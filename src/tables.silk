@@ -1,0 +1,325 @@
+// GFM pipe table parsing, column alignment, and cell line-break helpers (`tables`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import strutil { trim, displayWidth, pushStr, pushByte, utf16Len, utf16ToByteOffset, sysAlloc }
+
+pub struct PipeCell {
+  pub left: usize,   // byte offset immediately after leading '|' (or line start)
+  pub start: usize,  // byte offset of trimmed content start
+  pub end: usize,    // byte offset of trimmed content end
+  pub right: usize,  // byte offset of trailing '|' (or line end)
+}
+
+pub fn splitPipeCells(a: AllocRef, line: str) -> Vec<PipeCell> {
+  var cells = Vec<PipeCell>.new(a)
+  var start: usize = 0
+  var end = line.len
+  while (start < end && (line[start] == ' ' || line[start] == '\t')) start += 1
+  while (end > start && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\r')) end -= 1
+  if (start >= end) return cells
+  // Must contain at least one unescaped pipe
+  var hasPipe = false
+  var i = start
+  while (i < end) {
+    if (line[i] == '\\' && i + 1 < end) { i += 2
+      continue }
+    if (line[i] == '|') { hasPipe = true
+      break }
+    i += 1
+  }
+  if (!hasPipe) return cells
+  if (line[start] == '|') start += 1
+  if (end > start && line[end - 1] == '|') {
+    // Check it's not escaped
+    var bs: usize = 0
+    var k = end - 1
+    while (k > start && line[k - 1] == '\\') { bs += 1
+      k -= 1 }
+    if ((bs & 1) == 0) end -= 1
+  }
+  var cellStart = start
+  var inCode = false
+  var p = start
+  while (p <= end) {
+    var isSep = (p == end)
+    if (!isSep) {
+      if (line[p] == '\\' && p + 1 < end) { p += 2
+        continue }
+      if (line[p] == '`') { inCode = !inCode
+        p += 1
+        continue }
+      if (!inCode && line[p] == '|') isSep = true
+    }
+    if (isSep) {
+      var cs = cellStart
+      var ce = p
+      while (cs < ce && (line[cs] == ' ' || line[cs] == '\t')) cs += 1
+      while (ce > cs && (line[ce - 1] == ' ' || line[ce - 1] == '\t')) ce -= 1
+      _ = cells.push(PipeCell { .left = cellStart, .start = cs, .end = ce, .right = p })
+      cellStart = p + 1
+    }
+    p += 1
+  }
+  return cells
+}
+
+/// Validate a GFM delimiter row and return alignment string ('l', 'c', 'r' per column), or empty if invalid.
+pub fn parseDelimiterRow(a: AllocRef, line: str, expectedCols: usize) -> ByteBuf {
+  var aligns = ByteBuf.new(a)
+  var cells = splitPipeCells(a, line)
+  if (cells.len() == 0 || (expectedCols > 0 && cells.len() != expectedCols)) return aligns
+  const sl = cells.asSlice()
+  for (var i: usize = 0; i < sl.len; i++) {
+    const c = sl[i]
+    const content = line[c.start..c.end]
+    if (content.len == 0) { aligns.clear()
+      return aligns }
+    var leftColon = false
+    var rightColon = false
+    var s: usize = 0
+    var e = content.len
+    if (content[0] == ':') { leftColon = true
+      s = 1 }
+    if (e > s && content[e - 1] == ':') { rightColon = true
+      e -= 1 }
+    if (e <= s) { aligns.clear()
+      return aligns }
+    for (var k = s; k < e; k++) {
+      if (content[k] != '-') { aligns.clear()
+        return aligns }
+    }
+    if (leftColon && rightColon) pushByte(&mut aligns, 'c')
+    else if (rightColon) pushByte(&mut aligns, 'r')
+    else pushByte(&mut aligns, 'l')
+  }
+  return aligns
+}
+
+pub fn alignName(ch: u8) -> str<'static> {
+  if (ch == 'c') return "center"
+  if (ch == 'r') return "right"
+  return "left"
+}
+
+pub owned struct TableFormatResult {
+  pub changed: bool,
+  pub startUtf16: u64,
+  pub lengthUtf16: u64,
+  pub text: ByteBuf,
+  pub caretUtf16: u64,
+}
+
+/// Find and format the Markdown pipe table containing `caretUtf16`.
+pub fn formatTableAt(a: AllocRef, src: str, caretUtf16: u64) -> TableFormatResult {
+  var empty: TableFormatResult = { .changed = false, .startUtf16 = 0, .lengthUtf16 = 0, .text = ByteBuf.new(a), .caretUtf16 = caretUtf16 }
+  // Split lines with byte ranges
+  var lineStarts = Vec<usize>.new(a)
+  var lineEnds = Vec<usize>.new(a)
+  var pos: usize = 0
+  while (pos <= src.len) {
+    const nl = match text.findByte(src, '\n', pos) {
+      .Some(at) => at,
+      .None => src.len,
+    }
+    _ = lineStarts.push(pos)
+    _ = lineEnds.push(nl)
+    if (nl >= src.len) break
+    pos = nl + 1
+  }
+  const nLines = lineStarts.len()
+  if (nLines < 2) return empty
+  const caretByte = utf16ToByteOffset(src, caretUtf16)
+  var caretLine: usize = 0
+  const ls = lineStarts.asSlice()
+  const le = lineEnds.asSlice()
+  for (var i: usize = 0; i < nLines; i++) {
+    if (caretByte >= ls[i] && caretByte <= le[i]) {
+      caretLine = i
+      break
+    }
+  }
+  // Walk upward to find header + delimiter row covering caretLine
+  var firstLine = caretLine
+  while (firstLine > 0) {
+    var prevCells = splitPipeCells(a, src[ls[firstLine - 1]..le[firstLine - 1]])
+    if (prevCells.len() == 0) break
+    firstLine -= 1
+  }
+  if (firstLine + 1 >= nLines) return empty
+  var headerCells = splitPipeCells(a, src[ls[firstLine]..le[firstLine]])
+  if (headerCells.len() == 0) return empty
+  var aligns = parseDelimiterRow(a, src[ls[firstLine + 1]..le[firstLine + 1]], headerCells.len())
+  if (aligns.len() == 0) return empty
+  var lastLine = firstLine + 1
+  while (lastLine + 1 < nLines) {
+    var nextCells = splitPipeCells(a, src[ls[lastLine + 1]..le[lastLine + 1]])
+    if (nextCells.len() == 0) break
+    lastLine += 1
+  }
+  if (caretLine < firstLine || caretLine > lastLine) return empty
+
+  // Extract leading indent from header line
+  const headerLine = src[ls[firstLine]..le[firstLine]]
+  var indentLen: usize = 0
+  while (indentLen < headerLine.len && (headerLine[indentLen] == ' ' || headerLine[indentLen] == '\t')) indentLen += 1
+  const indent = headerLine[..indentLen]
+
+  // Determine max column count and widths
+  var numCols = headerCells.len()
+  for (var r = firstLine + 2; r <= lastLine; r++) {
+    var rc = splitPipeCells(a, src[ls[r]..le[r]])
+    if (rc.len() > numCols) numCols = rc.len()
+  }
+  var widths = Vec<usize>.new(a)
+  for (var c: usize = 0; c < numCols; c++) _ = widths.push(3usize)
+  var wsl = widths.asMutSlice()
+  for (var r = firstLine; r <= lastLine; r++) {
+    if (r == firstLine + 1) continue
+    const line = src[ls[r]..le[r]]
+    var rc = splitPipeCells(a, line)
+    const rsl = rc.asSlice()
+    for (var c: usize = 0; c < rsl.len; c++) {
+      const w = displayWidth(line[rsl[c].start..rsl[c].end])
+      if (w > wsl[c]) wsl[c] = w
+    }
+  }
+  // Guard 16 MiB total size
+  var estRowBytes: usize = indent.len + 4
+  for (var c: usize = 0; c < numCols; c++) estRowBytes += wsl[c] + 3
+  const rowCount = lastLine - firstLine + 1
+  if (estRowBytes * rowCount > 16777216) return empty
+
+  // Build formatted table
+  var out = ByteBuf.new(a)
+  const alignStr = aligns.asStr()
+  var newCaretOffsetInOut: usize = 0
+  for (var r = firstLine; r <= lastLine; r++) {
+    if (r > firstLine) pushByte(&mut out, '\n')
+    const lineStartInOut = out.len()
+    const line = src[ls[r]..le[r]]
+    pushStr(&mut out, indent)
+    if (r == firstLine + 1) {
+      pushByte(&mut out, '|')
+      for (var c: usize = 0; c < numCols; c++) {
+        const w = wsl[c]
+        const al = (c < alignStr.len) ? alignStr[c] : 'l'
+        pushByte(&mut out, ' ')
+        if (al == 'c') {
+          pushByte(&mut out, ':')
+          const dashes = (w > 2) ? w - 2 : 1usize
+          for (var d: usize = 0; d < dashes; d++) pushByte(&mut out, '-')
+          pushByte(&mut out, ':')
+        } else if (al == 'r') {
+          const dashes = (w > 1) ? w - 1 : 2usize
+          for (var d: usize = 0; d < dashes; d++) pushByte(&mut out, '-')
+          pushByte(&mut out, ':')
+        } else {
+          // Check if original had explicit left colon
+          var rc = splitPipeCells(a, line)
+          var explicitLeft = false
+          if (c < rc.len()) {
+            const cellStr = line[rc.asSlice()[c].start..rc.asSlice()[c].end]
+            if (cellStr.len > 0 && cellStr[0] == ':') explicitLeft = true
+          }
+          if (explicitLeft) {
+            pushByte(&mut out, ':')
+            const dashes = (w > 1) ? w - 1 : 2usize
+            for (var d: usize = 0; d < dashes; d++) pushByte(&mut out, '-')
+          } else {
+            for (var d: usize = 0; d < w; d++) pushByte(&mut out, '-')
+          }
+        }
+        pushStr(&mut out, " |")
+      }
+      if (r == caretLine) {
+        const rel = caretByte - ls[r]
+        const lineLen = out.len() - lineStartInOut
+        newCaretOffsetInOut = lineStartInOut + ((rel < lineLen) ? rel : lineLen)
+      }
+    } else {
+      var rc = splitPipeCells(a, line)
+      const rsl = rc.asSlice()
+      const relCaret = (r == caretLine) ? (caretByte - ls[r]) : 0usize
+      var mappedCaret = false
+      pushByte(&mut out, '|')
+      for (var c: usize = 0; c < numCols; c++) {
+        pushByte(&mut out, ' ')
+        const cellOutStart = out.len()
+        var content: str = ""
+        if (c < rsl.len) {
+          content = line[rsl[c].start..rsl[c].end]
+          if (r == caretLine && !mappedCaret && relCaret <= rsl[c].right) {
+            var intra: usize = 0
+            if (relCaret > rsl[c].start) {
+              intra = (relCaret <= rsl[c].end) ? (relCaret - rsl[c].start) : content.len
+            }
+            newCaretOffsetInOut = cellOutStart + intra
+            mappedCaret = true
+          }
+        }
+        pushStr(&mut out, content)
+        const cw = displayWidth(content)
+        const pad = (wsl[c] > cw) ? (wsl[c] - cw) : 0usize
+        for (var p: usize = 0; p < pad; p++) pushByte(&mut out, ' ')
+        pushStr(&mut out, " |")
+      }
+      if (r == caretLine && !mappedCaret) {
+        newCaretOffsetInOut = out.len()
+      }
+    }
+  }
+
+  const origSlice = src[ls[firstLine]..le[lastLine]]
+  if (text.eq(origSlice, out.asStr())) {
+    return empty
+  }
+  const startUtf16 = utf16Len(src[..ls[firstLine]])
+  const lengthUtf16 = utf16Len(origSlice)
+  const newCaretUtf16 = startUtf16 + utf16Len(out.asStr()[..newCaretOffsetInOut])
+  return TableFormatResult {
+    .changed = true,
+    .startUtf16 = startUtf16,
+    .lengthUtf16 = lengthUtf16,
+    .text = out,
+    .caretUtf16 = newCaretUtf16,
+  }
+}
+
+/// Check if cursor is inside a pipe table data/header cell (not delimiter row) for Option+Return -> `<br>`.
+pub fn isInsideTableCell(a: AllocRef, src: str, caretUtf16: u64) -> bool {
+  const bytePos = utf16ToByteOffset(src, caretUtf16)
+  // Find current line bounds
+  var lineStart = bytePos
+  while (lineStart > 0 && src[lineStart - 1] != '\n') lineStart -= 1
+  var lineEnd = bytePos
+  while (lineEnd < src.len && src[lineEnd] != '\n') lineEnd += 1
+  const curLine = src[lineStart..lineEnd]
+  var cells = splitPipeCells(a, curLine)
+  if (cells.len() == 0) return false
+  // Exclude delimiter row itself
+  var delim = parseDelimiterRow(a, curLine, cells.len())
+  if (delim.len() > 0) return false
+  // Confirm either next line is a delimiter row or a preceding contiguous pipe line is a delimiter row
+  if (lineEnd < src.len) {
+    var nStart = lineEnd + 1
+    var nEnd = nStart
+    while (nEnd < src.len && src[nEnd] != '\n') nEnd += 1
+    var nd = parseDelimiterRow(a, src[nStart..nEnd], cells.len())
+    if (nd.len() > 0) return true
+  }
+  var scanEnd = lineStart
+  while (scanEnd > 0) {
+    var pEnd = scanEnd - 1
+    var pStart = pEnd
+    while (pStart > 0 && src[pStart - 1] != '\n') pStart -= 1
+    const pline = src[pStart..pEnd]
+    var pc = splitPipeCells(a, pline)
+    if (pc.len() == 0) break
+    var pd = parseDelimiterRow(a, pline, pc.len())
+    if (pd.len() > 0) return true
+    scanEnd = pStart
+  }
+  return false
+}

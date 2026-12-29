@@ -1,0 +1,318 @@
+// POSIX Unix domain socket client & nonblocking server for FullBleed agent IPC (`transport`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.fs
+import std.env
+import std.text
+import strutil { pushStr, pushByte, pushU64, sysAlloc }
+
+pub const MAX_AGENT_BYTES: usize = 4194304 // 4 MiB
+
+const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+const SHUT_WR: i32 = 1
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const O_NONBLOCK: i32 = 0x0004
+const POLLIN: i16 = 0x0001
+const POLLOUT: i16 = 0x0004
+const LOCK_EX: i32 = 2
+const LOCK_NB: i32 = 4
+const O_RDONLY: i32 = 0
+const O_DIRECTORY: i32 = 0x00100000
+const O_NOFOLLOW: i32 = 0x00000100
+const O_CLOEXEC: i32 = 0x01000000
+
+struct SockAddrUn {
+  sun_len: u8,
+  sun_family: u8,
+  sun_path: [104]u8,
+}
+
+struct PollFd {
+  fd: i32,
+  events: i16,
+  revents: i16,
+}
+
+extern fn socket(domain: i32, sockType: i32, protocol: i32) -> i32
+extern fn bind(fd: i32, addr: *const void, addrlen: u32) -> i32
+extern fn connect(fd: i32, addr: *const void, addrlen: u32) -> i32
+extern fn listen(fd: i32, backlog: i32) -> i32
+extern fn accept(fd: i32, addr: *void, len: *u32) -> i32
+extern fn shutdown(fd: i32, how: i32) -> i32
+extern fn close(fd: i32) -> i32
+extern fn read(fd: i32, buf: *void, count: usize) -> isize
+extern fn write(fd: i32, buf: *const void, count: usize) -> isize
+extern fn poll(fds: *PollFd, nfds: u32, timeoutMs: i32) -> i32
+extern fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+extern fn chmod(path: *const u8, mode: u16) -> i32
+extern fn unlink(path: *const u8) -> i32
+extern fn open(path: *const u8, flags: i32, mode: u32) -> i32
+extern fn flock(fd: i32, op: i32) -> i32
+extern fn geteuid() -> u32
+extern fn getpeereid(fd: i32, euid: *u32, egid: *u32) -> i32
+
+pub fn resolveSocketPath(a: AllocRef, allowEnvOverride: bool) -> ByteBuf {
+  if (allowEnvOverride) {
+    match env.get(a, "FULLBLEED_SOCKET") {
+      .Ok(opt) => {
+        if let .Some(v) = opt {
+          if (v.len() > 0) return v
+        }
+      },
+      .Err(_) => {},
+    }
+  }
+  var out = ByteBuf.new(a)
+  match env.get(a, "HOME") {
+    .Ok(opt) => {
+      match opt {
+        .Some(h) => { pushStr(&mut out, h.asStr()) },
+        .None => { pushStr(&mut out, "/tmp") },
+      }
+    },
+    .Err(_) => { pushStr(&mut out, "/tmp") },
+  }
+  pushStr(&mut out, "/Library/Caches/app.fullsilk/agent.sock")
+  return out
+}
+
+fn fillAddr(path: str) -> Option<SockAddrUn> {
+  if (path.len == 0 || path.len >= 104) return .None
+  var addr: SockAddrUn = { .sun_len = 106, .sun_family = @cast<u8>(AF_UNIX), .sun_path = {} }
+  for (var i: usize = 0; i < path.len; i++) {
+    addr.sun_path[i] = path[i]
+  }
+  addr.sun_path[path.len] = 0
+  return .Some(addr)
+}
+
+pub fn verifyPeerSameUser(fd: i32) -> bool {
+  var peerUid: u32 = 0xFFFFFFFFu32
+  var peerGid: u32 = 0xFFFFFFFFu32
+  const rc = unsafe { getpeereid(fd, &mut peerUid, &mut peerGid) }
+  if (rc != 0) return false
+  const myUid = unsafe { geteuid() }
+  return peerUid == myUid
+}
+
+pub fn setNonBlocking(fd: i32) {
+  unsafe {
+    const flags = fcntl(fd, F_GETFL, 0)
+    if (flags >= 0) {
+      _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    }
+  }
+}
+
+pub owned struct AgentServer {
+  pub listenFd: i32,
+  pub lockDirFd: i32,
+  pub sockPath: ByteBuf,
+  pub epoch: u64,
+}
+
+pub fn newClosedServer(a: AllocRef) -> AgentServer {
+  return AgentServer { .listenFd = -1, .lockDirFd = -1, .sockPath = ByteBuf.new(a), .epoch = 0 }
+}
+
+pub fn stopAgentServer(srv: &mut AgentServer) {
+  srv.epoch += 1
+  if (srv.listenFd >= 0) {
+    unsafe { _ = close(srv.listenFd) }
+    srv.listenFd = -1
+  }
+  if (srv.sockPath.len() > 0) {
+    if let .Ok(cpath) = srv.sockPath.asCStr() {
+      unsafe { _ = unlink(cpath) }
+    }
+    srv.sockPath.clear()
+  }
+  if (srv.lockDirFd >= 0) {
+    unsafe { _ = close(srv.lockDirFd) }
+    srv.lockDirFd = -1
+  }
+}
+
+pub fn startAgentServer(a: AllocRef, srv: &mut AgentServer, path: str) -> Result<bool, str<'static>> {
+  stopAgentServer(srv)
+  // Ensure parent directory exists
+  var dirBuf = ByteBuf.new(a)
+  if let .Some(slash) = text.rfindByte(path, '/') {
+    pushStr(&mut dirBuf, path[..slash])
+  } else {
+    pushStr(&mut dirBuf, ".")
+  }
+  _ = fs.mkdirAll(a, dirBuf.asStr())
+  const dirCStr = match dirBuf.asCStr() {
+    .Ok(p) => p,
+    .Err(_) => { return .Err("Invalid socket directory.") },
+  }
+  unsafe { _ = chmod(dirCStr, 0o700) }
+  const lockFd = unsafe { open(dirCStr, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) }
+  if (lockFd < 0) return .Err("Could not open socket directory.")
+  if (unsafe { flock(lockFd, LOCK_EX | LOCK_NB) } != 0) {
+    unsafe { _ = close(lockFd) }
+    return .Err("Another FullBleed instance owns the agent socket.")
+  }
+
+  var pathBuf = ByteBuf.new(a)
+  pushStr(&mut pathBuf, path)
+  const pathCStr = match pathBuf.asCStr() {
+    .Ok(p) => p,
+    .Err(_) => {
+      unsafe { _ = close(lockFd) }
+      return .Err("Invalid socket path.")
+    },
+  }
+  // Remove stale socket
+  unsafe { _ = unlink(pathCStr) }
+
+  const addr = match fillAddr(path) {
+    .Some(v) => v,
+    .None => {
+      unsafe { _ = close(lockFd) }
+      return .Err("Socket path too long.")
+    },
+  }
+  const fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) }
+  if (fd < 0) {
+    unsafe { _ = close(lockFd) }
+    return .Err("Could not create Unix socket.")
+  }
+  if (unsafe { bind(fd, @cast<*const void>(&addr), 106u32) } != 0) {
+    unsafe {
+      _ = close(fd)
+      _ = close(lockFd)
+    }
+    return .Err("Could not bind Unix socket.")
+  }
+  unsafe { _ = chmod(pathCStr, 0o600) }
+  if (unsafe { listen(fd, 4) } != 0) {
+    unsafe {
+      _ = close(fd)
+      _ = unlink(pathCStr)
+      _ = close(lockFd)
+    }
+    return .Err("Could not listen on Unix socket.")
+  }
+  setNonBlocking(fd)
+  srv.listenFd = fd
+  srv.lockDirFd = lockFd
+  srv.sockPath = pathBuf
+  srv.epoch += 1
+  return .Ok(true)
+}
+
+/// Non-blocking accept of one same-user client; returns client fd or -1 if none pending.
+pub fn pollAcceptClient(srv: &AgentServer) -> i32 {
+  if (srv.listenFd < 0) return -1
+  var dummyLen: u32 = 0
+  const client = unsafe { accept(srv.listenFd, nullptr, &mut dummyLen) }
+  if (client < 0) return -1
+  if (!verifyPeerSameUser(client)) {
+    unsafe { _ = close(client) }
+    return -1
+  }
+  return client
+}
+
+/// Read complete EOF-delimited request up to 4 MiB with 3s timeout.
+pub fn readSocketRequest(a: AllocRef, fd: i32) -> Result<ByteBuf, str<'static>> {
+  var buf = ByteBuf.new(a)
+  var chunk: [16384]u8 = {}
+  while (true) {
+    var pfd: PollFd = { .fd = fd, .events = POLLIN, .revents = 0 }
+    const pr = unsafe { poll(&mut pfd, 1u32, 3000) }
+    if (pr <= 0) return .Err("Invalid request.")
+    const n = unsafe { read(fd, @cast<*void>(&mut chunk[0]), 16384usize) }
+    if (n < 0) return .Err("Invalid request.")
+    if (n == 0) break
+    const count = @cast<usize>(n)
+    if (buf.len() + count > MAX_AGENT_BYTES) return .Err("Invalid request.")
+    const slice: &[u8] = unsafe { { .ptr = @cast<*const u8>(&chunk[0]), .len = count } }
+    _ = buf.pushBytes(slice)
+  }
+  if (buf.len() == 0) return .Err("Invalid request.")
+  return .Ok(buf)
+}
+
+pub fn writeSocketReplyAndClose(fd: i32, payload: str) {
+  var off: usize = 0
+  while (off < payload.len) {
+    var pfd: PollFd = { .fd = fd, .events = POLLOUT, .revents = 0 }
+    const pr = unsafe { poll(&mut pfd, 1u32, 3000) }
+    if (pr <= 0) break
+    const n = unsafe { write(fd, @cast<*const void>(payload.ptr + off), payload.len - off) }
+    if (n <= 0) break
+    off += @cast<usize>(n)
+  }
+  unsafe {
+    _ = shutdown(fd, SHUT_WR)
+    _ = close(fd)
+  }
+}
+
+/// Blocking CLI client request to the running FullBleed Unix socket (10s timeout, peer UID check).
+pub fn cliSocketCall(a: AllocRef, sockPath: str, requestJson: str) -> Result<ByteBuf, str<'static>> {
+  if (requestJson.len > MAX_AGENT_BYTES) return .Err("Maximum request size is 4 MiB.")
+  const addr = match fillAddr(sockPath) {
+    .Some(v) => v,
+    .None => { return .Err("Invalid socket path.") },
+  }
+  const fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) }
+  if (fd < 0) return .Err("Could not create socket.")
+  if (unsafe { connect(fd, @cast<*const void>(&addr), 106u32) } != 0) {
+    unsafe { _ = close(fd) }
+    return .Err("FullBleed is not running or CLI/MCP access is off.")
+  }
+  if (!verifyPeerSameUser(fd)) {
+    unsafe { _ = close(fd) }
+    return .Err("Cannot verify FullBleed socket owner.")
+  }
+
+  var off: usize = 0
+  while (off < requestJson.len) {
+    var pfd: PollFd = { .fd = fd, .events = POLLOUT, .revents = 0 }
+    const pr = unsafe { poll(&mut pfd, 1u32, 10000) }
+    if (pr <= 0) {
+      unsafe { _ = close(fd) }
+      return .Err("Timed out sending request.")
+    }
+    const n = unsafe { write(fd, @cast<*const void>(requestJson.ptr + off), requestJson.len - off) }
+    if (n <= 0) {
+      unsafe { _ = close(fd) }
+      return .Err("Failed writing to FullBleed socket.")
+    }
+    off += @cast<usize>(n)
+  }
+  unsafe { _ = shutdown(fd, SHUT_WR) }
+
+  var reply = ByteBuf.new(a)
+  var chunk: [16384]u8 = {}
+  while (true) {
+    var pfd: PollFd = { .fd = fd, .events = POLLIN, .revents = 0 }
+    const pr = unsafe { poll(&mut pfd, 1u32, 10000) }
+    if (pr <= 0) {
+      unsafe { _ = close(fd) }
+      return .Err("Timed out waiting for FullBleed.")
+    }
+    const n = unsafe { read(fd, @cast<*void>(&mut chunk[0]), 16384usize) }
+    if (n < 0) {
+      unsafe { _ = close(fd) }
+      return .Err("Failed reading FullBleed response.")
+    }
+    if (n == 0) break
+    const count = @cast<usize>(n)
+    if (reply.len() + count > MAX_AGENT_BYTES) {
+      unsafe { _ = close(fd) }
+      return .Err("Response too large.")
+    }
+    const slice: &[u8] = unsafe { { .ptr = @cast<*const u8>(&chunk[0]), .len = count } }
+    _ = reply.pushBytes(slice)
+  }
+  unsafe { _ = close(fd) }
+  if (reply.len() == 0) return .Err("Empty response from FullBleed.")
+  return .Ok(reply)
+}

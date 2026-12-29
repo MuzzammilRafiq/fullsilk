@@ -1,0 +1,827 @@
+// Native LaTeX-subset-to-SVG math typesetter (`math`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import strutil { isAsciiAlpha, isAsciiDigit, isAsciiSpace, trim, pushStr, pushByte, pushU64, pushXmlEscaped, sysAlloc }
+import svg { beginSvg, endSvg }
+
+const MAX_MATH_BYTES: usize = 2048
+const MAX_MATH_DEPTH: usize = 24
+const MAX_SVG_BODY: usize = 131072
+
+pub owned struct MathBox {
+  pub width: u64,
+  pub above: u64,
+  pub below: u64,
+  pub body: ByteBuf,
+  pub limits: bool,
+}
+
+fn emptyBox(a: AllocRef) -> MathBox {
+  return MathBox { .width = 0, .above = 12, .below = 4, .body = ByteBuf.new(a), .limits = false }
+}
+
+fn lookupSymbol(cmd: str) -> Option<str<'static>> {
+  // Greek lowercase
+  if (text.eq(cmd, "alpha")) return .Some("α")
+  if (text.eq(cmd, "beta")) return .Some("β")
+  if (text.eq(cmd, "gamma")) return .Some("γ")
+  if (text.eq(cmd, "delta")) return .Some("δ")
+  if (text.eq(cmd, "epsilon") || text.eq(cmd, "varepsilon")) return .Some("ε")
+  if (text.eq(cmd, "zeta")) return .Some("ζ")
+  if (text.eq(cmd, "eta")) return .Some("η")
+  if (text.eq(cmd, "theta") || text.eq(cmd, "vartheta")) return .Some("θ")
+  if (text.eq(cmd, "iota")) return .Some("ι")
+  if (text.eq(cmd, "kappa")) return .Some("κ")
+  if (text.eq(cmd, "lambda")) return .Some("λ")
+  if (text.eq(cmd, "mu")) return .Some("μ")
+  if (text.eq(cmd, "nu")) return .Some("ν")
+  if (text.eq(cmd, "xi")) return .Some("ξ")
+  if (text.eq(cmd, "pi") || text.eq(cmd, "varpi")) return .Some("π")
+  if (text.eq(cmd, "rho") || text.eq(cmd, "varrho")) return .Some("ρ")
+  if (text.eq(cmd, "sigma") || text.eq(cmd, "varsigma")) return .Some("σ")
+  if (text.eq(cmd, "tau")) return .Some("τ")
+  if (text.eq(cmd, "upsilon")) return .Some("υ")
+  if (text.eq(cmd, "phi")) return .Some("ϕ")
+  if (text.eq(cmd, "varphi")) return .Some("φ")
+  if (text.eq(cmd, "chi")) return .Some("χ")
+  if (text.eq(cmd, "psi")) return .Some("ψ")
+  if (text.eq(cmd, "omega")) return .Some("ω")
+  // Greek uppercase
+  if (text.eq(cmd, "Gamma")) return .Some("Γ")
+  if (text.eq(cmd, "Delta")) return .Some("Δ")
+  if (text.eq(cmd, "Theta")) return .Some("Θ")
+  if (text.eq(cmd, "Lambda")) return .Some("Λ")
+  if (text.eq(cmd, "Xi")) return .Some("Ξ")
+  if (text.eq(cmd, "Pi")) return .Some("Π")
+  if (text.eq(cmd, "Sigma")) return .Some("Σ")
+  if (text.eq(cmd, "Upsilon")) return .Some("Υ")
+  if (text.eq(cmd, "Phi")) return .Some("Φ")
+  if (text.eq(cmd, "Psi")) return .Some("Ψ")
+  if (text.eq(cmd, "Omega")) return .Some("Ω")
+  // Operators & relations
+  if (text.eq(cmd, "pm")) return .Some("±")
+  if (text.eq(cmd, "mp")) return .Some("∓")
+  if (text.eq(cmd, "times")) return .Some("×")
+  if (text.eq(cmd, "div")) return .Some("÷")
+  if (text.eq(cmd, "cdot") || text.eq(cmd, "centerdot")) return .Some("·")
+  if (text.eq(cmd, "cdots")) return .Some("⋯")
+  if (text.eq(cmd, "ldots") || text.eq(cmd, "dots")) return .Some("…")
+  if (text.eq(cmd, "vdots")) return .Some("⋮")
+  if (text.eq(cmd, "ddots")) return .Some("⋱")
+  if (text.eq(cmd, "ast")) return .Some("∗")
+  if (text.eq(cmd, "star")) return .Some("⋆")
+  if (text.eq(cmd, "circ")) return .Some("∘")
+  if (text.eq(cmd, "bullet")) return .Some("•")
+  if (text.eq(cmd, "oplus")) return .Some("⊕")
+  if (text.eq(cmd, "otimes")) return .Some("⊗")
+  if (text.eq(cmd, "leq") || text.eq(cmd, "le")) return .Some("≤")
+  if (text.eq(cmd, "geq") || text.eq(cmd, "ge")) return .Some("≥")
+  if (text.eq(cmd, "neq") || text.eq(cmd, "ne")) return .Some("≠")
+  if (text.eq(cmd, "approx")) return .Some("≈")
+  if (text.eq(cmd, "equiv")) return .Some("≡")
+  if (text.eq(cmd, "sim")) return .Some("∼")
+  if (text.eq(cmd, "simeq")) return .Some("≃")
+  if (text.eq(cmd, "cong")) return .Some("≅")
+  if (text.eq(cmd, "propto")) return .Some("∝")
+  if (text.eq(cmd, "ll")) return .Some("≪")
+  if (text.eq(cmd, "gg")) return .Some("≫")
+  if (text.eq(cmd, "in")) return .Some("∈")
+  if (text.eq(cmd, "notin")) return .Some("∉")
+  if (text.eq(cmd, "ni")) return .Some("∋")
+  if (text.eq(cmd, "subset")) return .Some("⊂")
+  if (text.eq(cmd, "supset")) return .Some("⊃")
+  if (text.eq(cmd, "subseteq")) return .Some("⊆")
+  if (text.eq(cmd, "supseteq")) return .Some("⊇")
+  if (text.eq(cmd, "cup")) return .Some("∪")
+  if (text.eq(cmd, "cap")) return .Some("∩")
+  if (text.eq(cmd, "emptyset") || text.eq(cmd, "varnothing")) return .Some("∅")
+  if (text.eq(cmd, "forall")) return .Some("∀")
+  if (text.eq(cmd, "exists")) return .Some("∃")
+  if (text.eq(cmd, "neg") || text.eq(cmd, "lnot")) return .Some("¬")
+  if (text.eq(cmd, "land") || text.eq(cmd, "wedge")) return .Some("∧")
+  if (text.eq(cmd, "lor") || text.eq(cmd, "vee")) return .Some("∨")
+  if (text.eq(cmd, "infty")) return .Some("∞")
+  if (text.eq(cmd, "partial")) return .Some("∂")
+  if (text.eq(cmd, "nabla")) return .Some("∇")
+  if (text.eq(cmd, "hbar")) return .Some("ℏ")
+  if (text.eq(cmd, "ell")) return .Some("ℓ")
+  if (text.eq(cmd, "aleph")) return .Some("ℵ")
+  if (text.eq(cmd, "Re")) return .Some("ℜ")
+  if (text.eq(cmd, "Im")) return .Some("ℑ")
+  if (text.eq(cmd, "wp")) return .Some("℘")
+  if (text.eq(cmd, "angle")) return .Some("∠")
+  if (text.eq(cmd, "perp")) return .Some("⊥")
+  if (text.eq(cmd, "parallel")) return .Some("∥")
+  if (text.eq(cmd, "triangle")) return .Some("△")
+  if (text.eq(cmd, "degree")) return .Some("°")
+  if (text.eq(cmd, "prime")) return .Some("′")
+  if (text.eq(cmd, "therefore")) return .Some("∴")
+  if (text.eq(cmd, "because")) return .Some("∵")
+  // Arrows
+  if (text.eq(cmd, "to") || text.eq(cmd, "rightarrow")) return .Some("→")
+  if (text.eq(cmd, "leftarrow") || text.eq(cmd, "gets")) return .Some("←")
+  if (text.eq(cmd, "leftrightarrow")) return .Some("↔")
+  if (text.eq(cmd, "Rightarrow") || text.eq(cmd, "implies")) return .Some("⇒")
+  if (text.eq(cmd, "Leftarrow")) return .Some("⇐")
+  if (text.eq(cmd, "Leftrightarrow") || text.eq(cmd, "iff")) return .Some("⇔")
+  if (text.eq(cmd, "mapsto")) return .Some("↦")
+  if (text.eq(cmd, "uparrow")) return .Some("↑")
+  if (text.eq(cmd, "downarrow")) return .Some("↓")
+  // Big operators
+  if (text.eq(cmd, "sum")) return .Some("∑")
+  if (text.eq(cmd, "prod")) return .Some("∏")
+  if (text.eq(cmd, "coprod")) return .Some("∐")
+  if (text.eq(cmd, "int")) return .Some("∫")
+  if (text.eq(cmd, "iint")) return .Some("∬")
+  if (text.eq(cmd, "iiint")) return .Some("∭")
+  if (text.eq(cmd, "oint")) return .Some("∮")
+  if (text.eq(cmd, "bigcup")) return .Some("⋃")
+  if (text.eq(cmd, "bigcap")) return .Some("⋂")
+  // Delimiters & spaces
+  if (text.eq(cmd, "langle")) return .Some("⟨")
+  if (text.eq(cmd, "rangle")) return .Some("⟩")
+  if (text.eq(cmd, "lfloor")) return .Some("⌊")
+  if (text.eq(cmd, "rfloor")) return .Some("⌋")
+  if (text.eq(cmd, "lceil")) return .Some("⌈")
+  if (text.eq(cmd, "rceil")) return .Some("⌉")
+  if (text.eq(cmd, "lvert") || text.eq(cmd, "rvert") || text.eq(cmd, "vert")) return .Some("|")
+  if (text.eq(cmd, "lVert") || text.eq(cmd, "rVert") || text.eq(cmd, "Vert")) return .Some("‖")
+  if (text.eq(cmd, "{")) return .Some("{")
+  if (text.eq(cmd, "}")) return .Some("}")
+  if (text.eq(cmd, "quad")) return .Some("  ")
+  if (text.eq(cmd, "qquad")) return .Some("    ")
+  if (text.eq(cmd, ",") || text.eq(cmd, ";") || text.eq(cmd, ":")) return .Some(" ")
+  return .None
+}
+
+fn isNamedOp(cmd: str) -> bool {
+  return text.eq(cmd, "sin") || text.eq(cmd, "cos") || text.eq(cmd, "tan") ||
+    text.eq(cmd, "sec") || text.eq(cmd, "csc") || text.eq(cmd, "cot") ||
+    text.eq(cmd, "arcsin") || text.eq(cmd, "arccos") || text.eq(cmd, "arctan") ||
+    text.eq(cmd, "sinh") || text.eq(cmd, "cosh") || text.eq(cmd, "tanh") ||
+    text.eq(cmd, "log") || text.eq(cmd, "ln") || text.eq(cmd, "exp") ||
+    text.eq(cmd, "lim") || text.eq(cmd, "sup") || text.eq(cmd, "inf") ||
+    text.eq(cmd, "min") || text.eq(cmd, "max") || text.eq(cmd, "det") ||
+    text.eq(cmd, "dim") || text.eq(cmd, "ker") || text.eq(cmd, "gcd") ||
+    text.eq(cmd, "deg") || text.eq(cmd, "arg") || text.eq(cmd, "mod")
+}
+
+fn isLimitOp(cmd: str) -> bool {
+  return text.eq(cmd, "sum") || text.eq(cmd, "prod") || text.eq(cmd, "lim") ||
+    text.eq(cmd, "sup") || text.eq(cmd, "inf") || text.eq(cmd, "min") ||
+    text.eq(cmd, "max") || text.eq(cmd, "bigcup") || text.eq(cmd, "bigcap")
+}
+
+fn makeTextBox(a: AllocRef, label: str, fontSize: u64, italic: bool, bold: bool, mono: bool, color: str) -> MathBox {
+  var body = ByteBuf.new(a)
+  // Approximate glyph width
+  var chars: u64 = 0
+  var i: usize = 0
+  while (i < label.len) {
+    const b = label[i]
+    if (b < 0x80) i += 1
+    else if ((b & 0xE0) == 0xC0) i += 2
+    else if ((b & 0xF0) == 0xE0) i += 3
+    else i += 4
+    chars += 1
+  }
+  const charW = (fontSize * 62) / 100
+  const width = (chars == 0) ? 0u64 : chars * charW + 2
+  const above = (fontSize * 85) / 100
+  const below = (fontSize * 25) / 100
+  pushStr(&mut body, "<text x='0' y='0' fill='")
+  pushStr(&mut body, color)
+  pushStr(&mut body, "' font-family='")
+  if (mono) pushStr(&mut body, "SF Mono,Menlo,monospace")
+  else pushStr(&mut body, "STIX Two Math,Georgia,Times New Roman,serif")
+  pushStr(&mut body, "' font-size='")
+  pushU64(&mut body, fontSize)
+  if (italic) pushStr(&mut body, "' font-style='italic")
+  if (bold) pushStr(&mut body, "' font-weight='700")
+  pushStr(&mut body, "'>")
+  pushXmlEscaped(&mut body, label)
+  pushStr(&mut body, "</text>")
+  return MathBox { .width = width, .above = above, .below = below, .body = body, .limits = false }
+}
+
+fn mapBlackboard(ch: u8) -> str<'static> {
+  if (ch == 'N') return "ℕ"
+  if (ch == 'Z') return "ℤ"
+  if (ch == 'Q') return "ℚ"
+  if (ch == 'R') return "ℝ"
+  if (ch == 'C') return "ℂ"
+  if (ch == 'H') return "ℍ"
+  if (ch == 'P') return "ℙ"
+  return ""
+}
+
+fn readGroup<'a>(s: str<'a>, pos: &mut usize) -> str<'a> {
+  while (*pos < s.len && isAsciiSpace(s[*pos])) *pos += 1
+  if (*pos >= s.len) return ""
+  if (s[*pos] == '{') {
+    *pos += 1
+    const start = *pos
+    var depth: usize = 1
+    while (*pos < s.len && depth > 0) {
+      if (s[*pos] == '\\' && *pos + 1 < s.len) { *pos += 2
+        continue }
+      if (s[*pos] == '{') depth += 1
+      else if (s[*pos] == '}') depth -= 1
+      if (depth > 0) *pos += 1
+    }
+    const end = *pos
+    if (*pos < s.len && s[*pos] == '}') *pos += 1
+    return s[start..end]
+  }
+  if (s[*pos] == '\\') {
+    const start = *pos
+    *pos += 1
+    while (*pos < s.len && isAsciiAlpha(s[*pos])) *pos += 1
+    if (*pos == start + 1 && *pos < s.len) *pos += 1
+    return s[start..*pos]
+  }
+  const start = *pos
+  *pos += 1
+  return s[start..*pos]
+}
+
+fn renderRow(a: AllocRef, boxes: &Vec<MathBox>, gap: u64) -> MathBox {
+  var body = ByteBuf.new(a)
+  var x: u64 = 0
+  var above: u64 = 10
+  var below: u64 = 4
+  const sl = boxes.asSlice()
+  for (var i: usize = 0; i < sl.len; i++) {
+    if (i > 0) x += gap
+    if (sl[i].above > above) above = sl[i].above
+    if (sl[i].below > below) below = sl[i].below
+    if (x == 0) {
+      pushStr(&mut body, sl[i].body.asStr())
+    } else {
+      pushStr(&mut body, "<g transform='translate(")
+      pushU64(&mut body, x)
+      pushStr(&mut body, ",0)'>")
+      pushStr(&mut body, sl[i].body.asStr())
+      pushStr(&mut body, "</g>")
+    }
+    x += sl[i].width
+  }
+  return MathBox { .width = x, .above = above, .below = below, .body = body, .limits = false }
+}
+
+fn renderGridEnv(a: AllocRef, env: str, inner: str, fontSize: u64, color: str, depth: usize) -> MathBox {
+  // Split rows on '\\', cols on '&'
+  var rows = Vec<Vec<MathBox>>.new(a)
+  var colWidths = Vec<u64>.new(a)
+  var pos: usize = 0
+  while (pos <= inner.len && rows.len() < 32) {
+    var rowEnd = inner.len
+    var braceDepth: usize = 0
+    var k = pos
+    while (k < inner.len) {
+      if (inner[k] == '{') braceDepth += 1
+      else if (inner[k] == '}' && braceDepth > 0) braceDepth -= 1
+      else if (braceDepth == 0 && k + 1 < inner.len && inner[k] == '\\' && inner[k + 1] == '\\') {
+        rowEnd = k
+        break
+      }
+      k += 1
+    }
+    const rowSrc = trim(inner[pos..rowEnd])
+    if (rowSrc.len > 0 || rowEnd < inner.len) {
+      var cells = Vec<MathBox>.new(a)
+      var cpos: usize = 0
+      while (cpos <= rowSrc.len && cells.len() < 16) {
+        var cend = rowSrc.len
+        var bd: usize = 0
+        var ck = cpos
+        while (ck < rowSrc.len) {
+          if (rowSrc[ck] == '{') bd += 1
+          else if (rowSrc[ck] == '}' && bd > 0) bd -= 1
+          else if (bd == 0 && rowSrc[ck] == '&') { cend = ck
+            break }
+          ck += 1
+        }
+        var cellBox = typesetExpr(a, trim(rowSrc[cpos..cend]), fontSize, false, color, depth + 1)
+        const colIdx = cells.len()
+        while (colWidths.len() <= colIdx) _ = colWidths.push(0u64)
+        if (cellBox.width > colWidths.asSlice()[colIdx]) {
+          colWidths.asMutSlice()[colIdx] = cellBox.width
+        }
+        _ = cells.push(cellBox)
+        if (cend >= rowSrc.len) break
+        cpos = cend + 1
+      }
+      _ = rows.push(cells)
+    }
+    if (rowEnd >= inner.len) break
+    pos = rowEnd + 2
+  }
+
+  var body = ByteBuf.new(a)
+  const colGap: u64 = 12
+  const rowGap: u64 = 6
+  var totalW: u64 = 0
+  const cw = colWidths.asSlice()
+  for (var c: usize = 0; c < cw.len; c++) {
+    if (c > 0) totalW += colGap
+    totalW += cw[c]
+  }
+  var totalH: u64 = 0
+  const rsl = rows.asSlice()
+  for (var r: usize = 0; r < rsl.len; r++) {
+    var rAbove: u64 = 12
+    var rBelow: u64 = 4
+    const csl = rsl[r].asSlice()
+    for (var c: usize = 0; c < csl.len; c++) {
+      if (csl[c].above > rAbove) rAbove = csl[c].above
+      if (csl[c].below > rBelow) rBelow = csl[c].below
+    }
+    if (r > 0) totalH += rowGap
+    totalH += rAbove + rBelow
+  }
+  const padX: u64 = (text.eq(env, "pmatrix") || text.eq(env, "bmatrix") || text.eq(env, "Bmatrix") || text.eq(env, "vmatrix") || text.eq(env, "Vmatrix") || text.eq(env, "cases") || text.eq(env, "dcases")) ? 12u64 : 2u64
+  const fullW = totalW + padX * 2
+  const halfH = totalH / 2
+  var y: i64 = -@cast<i64>(halfH)
+  for (var r: usize = 0; r < rsl.len; r++) {
+    var rAbove: u64 = 12
+    var rBelow: u64 = 4
+    const csl = rsl[r].asSlice()
+    for (var c: usize = 0; c < csl.len; c++) {
+      if (csl[c].above > rAbove) rAbove = csl[c].above
+      if (csl[c].below > rBelow) rBelow = csl[c].below
+    }
+    const baseY = y + @cast<i64>(rAbove)
+    var x: u64 = padX
+    for (var c: usize = 0; c < csl.len; c++) {
+      const dx = x + (cw[c] - csl[c].width) / 2
+      pushStr(&mut body, "<g transform='translate(")
+      pushU64(&mut body, dx)
+      pushByte(&mut body, ',')
+      if (baseY < 0) { pushByte(&mut body, '-')
+        pushU64(&mut body, @cast<u64>(-baseY)) }
+      else pushU64(&mut body, @cast<u64>(baseY))
+      pushStr(&mut body, ")'>")
+      pushStr(&mut body, csl[c].body.asStr())
+      pushStr(&mut body, "</g>")
+      x += cw[c] + colGap
+    }
+    y += @cast<i64>(rAbove + rBelow + rowGap)
+  }
+  // Draw brackets for matrix/cases
+  const topY = -@cast<i64>(halfH)
+  const botY = @cast<i64>(halfH)
+  if (text.eq(env, "bmatrix") || text.eq(env, "pmatrix") || text.eq(env, "vmatrix") || text.eq(env, "Vmatrix") || text.eq(env, "cases") || text.eq(env, "dcases") || text.eq(env, "Bmatrix")) {
+    pushStr(&mut body, "<line x1='4' y1='")
+    if (topY < 0) { pushByte(&mut body, '-')
+      pushU64(&mut body, @cast<u64>(-topY)) } else pushU64(&mut body, @cast<u64>(topY))
+    pushStr(&mut body, "' x2='4' y2='")
+    pushU64(&mut body, @cast<u64>(botY))
+    pushStr(&mut body, "' stroke='")
+    pushStr(&mut body, color)
+    pushStr(&mut body, "' stroke-width='1.5'/>")
+    if (!text.eq(env, "cases") && !text.eq(env, "dcases")) {
+      pushStr(&mut body, "<line x1='")
+      pushU64(&mut body, fullW - 4)
+      pushStr(&mut body, "' y1='")
+      if (topY < 0) { pushByte(&mut body, '-')
+        pushU64(&mut body, @cast<u64>(-topY)) } else pushU64(&mut body, @cast<u64>(topY))
+      pushStr(&mut body, "' x2='")
+      pushU64(&mut body, fullW - 4)
+      pushStr(&mut body, "' y2='")
+      pushU64(&mut body, @cast<u64>(botY))
+      pushStr(&mut body, "' stroke='")
+      pushStr(&mut body, color)
+      pushStr(&mut body, "' stroke-width='1.5'/>")
+    }
+  }
+  return MathBox { .width = fullW, .above = halfH + 4, .below = halfH + 4, .body = body, .limits = false }
+}
+
+fn typesetAtom(a: AllocRef, src: str, pos: &mut usize, fontSize: u64, display: bool, color: str, depth: usize) -> MathBox {
+  if (depth > MAX_MATH_DEPTH) return emptyBox(a)
+  while (*pos < src.len && isAsciiSpace(src[*pos])) *pos += 1
+  if (*pos >= src.len) return emptyBox(a)
+  const c = src[*pos]
+  if (c == '{') {
+    const inner = readGroup(src, pos)
+    return typesetExpr(a, inner, fontSize, display, color, depth + 1)
+  }
+  if (c == '\\') {
+    *pos += 1
+    if (*pos >= src.len) return emptyBox(a)
+    var cmdStart = *pos
+    if (isAsciiAlpha(src[*pos])) {
+      while (*pos < src.len && isAsciiAlpha(src[*pos])) *pos += 1
+    } else {
+      *pos += 1
+    }
+    const cmd = src[cmdStart..*pos]
+    // \begin{env}...\end{env}
+    if (text.eq(cmd, "begin")) {
+      const env = readGroup(src, pos)
+      var endTag = ByteBuf.new(a)
+      pushStr(&mut endTag, "\\end{")
+      pushStr(&mut endTag, env)
+      pushByte(&mut endTag, '}')
+      if let .Some(endPos) = text.findStr(src, endTag.asStr(), *pos) {
+        var inner = src[*pos..endPos]
+        *pos = endPos + endTag.len()
+        if (text.eq(env, "array")) {
+          var p: usize = 0
+          _ = readGroup(inner, &mut p)
+          inner = inner[p..]
+        }
+        return renderGridEnv(a, env, inner, fontSize, color, depth + 1)
+      }
+      return emptyBox(a)
+    }
+    // \frac{a}{b}, \binom{n}{k}
+    if (text.eq(cmd, "frac") || text.eq(cmd, "dfrac") || text.eq(cmd, "tfrac") || text.eq(cmd, "cfrac") ||
+        text.eq(cmd, "binom") || text.eq(cmd, "dbinom") || text.eq(cmd, "tbinom")) {
+      const numSrc = readGroup(src, pos)
+      const denSrc = readGroup(src, pos)
+      const subSize = (fontSize > 12) ? (fontSize * 82) / 100 : fontSize
+      var num = typesetExpr(a, numSrc, subSize, false, color, depth + 1)
+      var den = typesetExpr(a, denSrc, subSize, false, color, depth + 1)
+      const isBinom = text.eq(cmd, "binom") || text.eq(cmd, "dbinom") || text.eq(cmd, "tbinom")
+      const innerW = (num.width > den.width) ? num.width : den.width
+      const pad: u64 = isBinom ? 10u64 : 4u64
+      const fullW = innerW + pad * 2
+      const barY: i64 = -@cast<i64>((fontSize * 30) / 100)
+      const numY: i64 = barY - 3 - @cast<i64>(num.below)
+      const denY: i64 = barY + 4 + @cast<i64>(den.above)
+      const numX = pad + (innerW - num.width) / 2
+      const denX = pad + (innerW - den.width) / 2
+      var body = ByteBuf.new(a)
+      pushStr(&mut body, "<g transform='translate(")
+      pushU64(&mut body, numX)
+      pushStr(&mut body, ",-")
+      pushU64(&mut body, @cast<u64>(-numY))
+      pushStr(&mut body, ")'>")
+      pushStr(&mut body, num.body.asStr())
+      pushStr(&mut body, "</g>")
+      if (!isBinom) {
+        pushStr(&mut body, "<line x1='2' y1='")
+        pushByte(&mut body, '-')
+        pushU64(&mut body, @cast<u64>(-barY))
+        pushStr(&mut body, "' x2='")
+        pushU64(&mut body, fullW - 2)
+        pushStr(&mut body, "' y2='")
+        pushByte(&mut body, '-')
+        pushU64(&mut body, @cast<u64>(-barY))
+        pushStr(&mut body, "' stroke='")
+        pushStr(&mut body, color)
+        pushStr(&mut body, "' stroke-width='1.2'/>")
+      } else {
+        pushStr(&mut body, "<text x='1' y='4' fill='")
+        pushStr(&mut body, color)
+        pushStr(&mut body, "' font-size='")
+        pushU64(&mut body, fontSize + 10)
+        pushStr(&mut body, "'>(</text><text x='")
+        pushU64(&mut body, fullW - 8)
+        pushStr(&mut body, "' y='4' fill='")
+        pushStr(&mut body, color)
+        pushStr(&mut body, "' font-size='")
+        pushU64(&mut body, fontSize + 10)
+        pushStr(&mut body, "'>)</text>")
+      }
+      pushStr(&mut body, "<g transform='translate(")
+      pushU64(&mut body, denX)
+      pushByte(&mut body, ',')
+      if (denY < 0) { pushByte(&mut body, '-')
+        pushU64(&mut body, @cast<u64>(-denY)) }
+      else pushU64(&mut body, @cast<u64>(denY))
+      pushStr(&mut body, ")'>")
+      pushStr(&mut body, den.body.asStr())
+      pushStr(&mut body, "</g>")
+      const above = @cast<u64>(-numY) + num.above + 2
+      const below = (denY > 0 ? @cast<u64>(denY) : 0u64) + den.below + 2
+      return MathBox { .width = fullW, .above = above, .below = below, .body = body, .limits = false }
+    }
+    // \sqrt[n]{x}
+    if (text.eq(cmd, "sqrt")) {
+      var idxSrc: str = ""
+      while (*pos < src.len && isAsciiSpace(src[*pos])) *pos += 1
+      if (*pos < src.len && src[*pos] == '[') {
+        *pos += 1
+        const s0 = *pos
+        while (*pos < src.len && src[*pos] != ']') *pos += 1
+        idxSrc = src[s0..*pos]
+        if (*pos < src.len) *pos += 1
+      }
+      const radSrc = readGroup(src, pos)
+      var rad = typesetExpr(a, radSrc, fontSize, false, color, depth + 1)
+      const lead: u64 = 12
+      const top = rad.above + 3
+      const fullW = lead + rad.width + 3
+      var body = ByteBuf.new(a)
+      pushStr(&mut body, "<path d='M 1 -4 L 4 2 L 9 -")
+      pushU64(&mut body, top)
+      pushStr(&mut body, " L ")
+      pushU64(&mut body, fullW - 1)
+      pushStr(&mut body, " -")
+      pushU64(&mut body, top)
+      pushStr(&mut body, "' fill='none' stroke='")
+      pushStr(&mut body, color)
+      pushStr(&mut body, "' stroke-width='1.3'/>")
+      if (idxSrc.len > 0) {
+        var idxBox = typesetExpr(a, idxSrc, (fontSize * 60) / 100, false, color, depth + 1)
+        pushStr(&mut body, "<g transform='translate(0,-")
+        pushU64(&mut body, top - 2)
+        pushStr(&mut body, ")'>")
+        pushStr(&mut body, idxBox.body.asStr())
+        pushStr(&mut body, "</g>")
+      }
+      pushStr(&mut body, "<g transform='translate(")
+      pushU64(&mut body, lead)
+      pushStr(&mut body, ",0)'>")
+      pushStr(&mut body, rad.body.asStr())
+      pushStr(&mut body, "</g>")
+      return MathBox { .width = fullW, .above = top + 2, .below = rad.below + 2, .body = body, .limits = false }
+    }
+    // Text / font style commands
+    if (text.eq(cmd, "text") || text.eq(cmd, "textrm") || text.eq(cmd, "mbox") || text.eq(cmd, "mathrm") || text.eq(cmd, "operatorname")) {
+      const inner = readGroup(src, pos)
+      return makeTextBox(a, inner, fontSize, false, false, false, color)
+    }
+    if (text.eq(cmd, "mathbf") || text.eq(cmd, "textbf") || text.eq(cmd, "boldsymbol")) {
+      const inner = readGroup(src, pos)
+      return makeTextBox(a, inner, fontSize, false, true, false, color)
+    }
+    if (text.eq(cmd, "mathtt") || text.eq(cmd, "texttt")) {
+      const inner = readGroup(src, pos)
+      return makeTextBox(a, inner, fontSize, false, false, true, color)
+    }
+    if (text.eq(cmd, "mathbb")) {
+      const inner = readGroup(src, pos)
+      var mapped = ByteBuf.new(a)
+      for (var k: usize = 0; k < inner.len; k++) {
+        const bb = mapBlackboard(inner[k])
+        if (bb.len > 0) pushStr(&mut mapped, bb)
+        else pushByte(&mut mapped, inner[k])
+      }
+      return makeTextBox(a, mapped.asStr(), fontSize, false, true, false, color)
+    }
+    if (text.eq(cmd, "textcolor") || text.eq(cmd, "color")) {
+      const colName = readGroup(src, pos)
+      var mappedCol = color
+      if (text.eq(colName, "red")) mappedCol = "#ff0000"
+      else if (text.eq(colName, "blue")) mappedCol = "#0000ff"
+      else if (text.eq(colName, "green")) mappedCol = "#00ff00"
+      else if (text.eq(colName, "orange") || text.eq(colName, "gold")) mappedCol = "#ffff00"
+      else if (text.eq(colName, "purple") || text.eq(colName, "violet")) mappedCol = "#ff00ff"
+      else if (text.eq(colName, "gray") || text.eq(colName, "grey")) mappedCol = "#777777"
+      else if (colName.len == 7 && colName[0] == '#') mappedCol = colName
+      if (text.eq(cmd, "textcolor")) {
+        const inner = readGroup(src, pos)
+        return typesetExpr(a, inner, fontSize, display, mappedCol, depth + 1)
+      }
+      return emptyBox(a)
+    }
+    // Accents (\bar, \hat, \vec, \tilde, \overline, \underline, \boxed)
+    if (text.eq(cmd, "bar") || text.eq(cmd, "overline") || text.eq(cmd, "hat") || text.eq(cmd, "widehat") ||
+        text.eq(cmd, "vec") || text.eq(cmd, "tilde") || text.eq(cmd, "widetilde") || text.eq(cmd, "dot") ||
+        text.eq(cmd, "underline") || text.eq(cmd, "boxed")) {
+      const inner = readGroup(src, pos)
+      var b = typesetExpr(a, inner, fontSize, false, color, depth + 1)
+      var body = ByteBuf.new(a)
+      const pad: u64 = text.eq(cmd, "boxed") ? 4u64 : 0u64
+      pushStr(&mut body, "<g transform='translate(")
+      pushU64(&mut body, pad)
+      pushStr(&mut body, ",0)'>")
+      pushStr(&mut body, b.body.asStr())
+      pushStr(&mut body, "</g>")
+      if (text.eq(cmd, "bar") || text.eq(cmd, "overline")) {
+        pushStr(&mut body, "<line x1='0' y1='-")
+        pushU64(&mut body, b.above + 2)
+        pushStr(&mut body, "' x2='")
+        pushU64(&mut body, b.width)
+        pushStr(&mut body, "' y2='-")
+        pushU64(&mut body, b.above + 2)
+        pushStr(&mut body, "' stroke='")
+        pushStr(&mut body, color)
+        pushStr(&mut body, "' stroke-width='1.2'/>")
+        b.above += 4
+      } else if (text.eq(cmd, "underline")) {
+        pushStr(&mut body, "<line x1='0' y1='")
+        pushU64(&mut body, b.below + 2)
+        pushStr(&mut body, "' x2='")
+        pushU64(&mut body, b.width)
+        pushStr(&mut body, "' y2='")
+        pushU64(&mut body, b.below + 2)
+        pushStr(&mut body, "' stroke='")
+        pushStr(&mut body, color)
+        pushStr(&mut body, "' stroke-width='1.2'/>")
+        b.below += 4
+      } else if (text.eq(cmd, "boxed")) {
+        pushStr(&mut body, "<rect x='0' y='-")
+        pushU64(&mut body, b.above + 3)
+        pushStr(&mut body, "' width='")
+        pushU64(&mut body, b.width + 8)
+        pushStr(&mut body, "' height='")
+        pushU64(&mut body, b.above + b.below + 6)
+        pushStr(&mut body, "' fill='none' stroke='")
+        pushStr(&mut body, color)
+        pushStr(&mut body, "' stroke-width='1.2'/>")
+        b.width += 8
+        b.above += 4
+        b.below += 4
+      } else {
+        const mark: str = text.eq(cmd, "vec") ? "→" : (text.eq(cmd, "tilde") || text.eq(cmd, "widetilde") ? "˜" : (text.eq(cmd, "dot") ? "˙" : "^"))
+        pushStr(&mut body, "<text x='")
+        pushU64(&mut body, b.width / 2)
+        pushStr(&mut body, "' y='-")
+        pushU64(&mut body, b.above)
+        pushStr(&mut body, "' text-anchor='middle' fill='")
+        pushStr(&mut body, color)
+        pushStr(&mut body, "' font-size='11'>")
+        pushXmlEscaped(&mut body, mark)
+        pushStr(&mut body, "</text>")
+        b.above += 6
+      }
+      b.body = body
+      return b
+    }
+    // \left / \right delimiter sizing passthrough
+    if (text.eq(cmd, "left") || text.eq(cmd, "right")) {
+      while (*pos < src.len && isAsciiSpace(src[*pos])) *pos += 1
+      if (*pos < src.len) {
+        if (src[*pos] == '.') { *pos += 1
+          return emptyBox(a) }
+        if (src[*pos] == '\\') return typesetAtom(a, src, pos, fontSize, display, color, depth + 1)
+        const d = src[*pos..*pos + 1]
+        *pos += 1
+        return makeTextBox(a, d, fontSize + 2, false, false, false, color)
+      }
+      return emptyBox(a)
+    }
+    if (text.eq(cmd, "limits") || text.eq(cmd, "nolimits") || text.eq(cmd, "displaystyle")) {
+      return emptyBox(a)
+    }
+    // Known symbol
+    if let .Some(sym) = lookupSymbol(cmd) {
+      const sz = isLimitOp(cmd) && display ? (fontSize + 6) : fontSize
+      var b = makeTextBox(a, sym, sz, false, false, false, color)
+      b.limits = isLimitOp(cmd) && display
+      return b
+    }
+    // Known named operator
+    if (isNamedOp(cmd)) {
+      var b = makeTextBox(a, cmd, fontSize, false, false, false, color)
+      b.limits = isLimitOp(cmd) && display
+      return b
+    }
+    // Unknown command: render literally
+    return makeTextBox(a, cmd, fontSize, false, false, false, color)
+  }
+
+  // Plain character / number / variable
+  if (isAsciiDigit(c)) {
+    const start = *pos
+    while (*pos < src.len && (isAsciiDigit(src[*pos]) || src[*pos] == '.')) *pos += 1
+    return makeTextBox(a, src[start..*pos], fontSize, false, false, false, color)
+  }
+  const ch = src[*pos..*pos + 1]
+  *pos += 1
+  const isItalic = isAsciiAlpha(c)
+  return makeTextBox(a, ch, fontSize, isItalic, false, false, color)
+}
+
+fn typesetExpr(a: AllocRef, src: str, fontSize: u64, display: bool, color: str, depth: usize) -> MathBox {
+  if (depth > MAX_MATH_DEPTH) return emptyBox(a)
+  var items = Vec<MathBox>.new(a)
+  var pos: usize = 0
+  while (pos < src.len) {
+    while (pos < src.len && isAsciiSpace(src[pos])) pos += 1
+    if (pos >= src.len) break
+    var atom = typesetAtom(a, src, &mut pos, fontSize, display, color, depth + 1)
+    // Check for ^ and _ scripts
+    var hasSup = false
+    var hasSub = false
+    var supBox = emptyBox(a)
+    var subBox = emptyBox(a)
+    var scount: usize = 0
+    while (scount < 2) {
+      while (pos < src.len && isAsciiSpace(src[pos])) pos += 1
+      if (pos < src.len && src[pos] == '^' && !hasSup) {
+        pos += 1
+        const g = readGroup(src, &mut pos)
+        supBox = typesetExpr(a, g, (fontSize * 68) / 100, false, color, depth + 1)
+        hasSup = true
+      } else if (pos < src.len && src[pos] == '_' && !hasSub) {
+        pos += 1
+        const g = readGroup(src, &mut pos)
+        subBox = typesetExpr(a, g, (fontSize * 68) / 100, false, color, depth + 1)
+        hasSub = true
+      } else {
+        break
+      }
+      scount += 1
+    }
+    if (hasSup || hasSub) {
+      var body = ByteBuf.new(a)
+      if (atom.limits) {
+        // Place scripts above/below operator
+        var w = atom.width
+        if (hasSup && supBox.width > w) w = supBox.width
+        if (hasSub && subBox.width > w) w = subBox.width
+        const ax = (w - atom.width) / 2
+        pushStr(&mut body, "<g transform='translate(")
+        pushU64(&mut body, ax)
+        pushStr(&mut body, ",0)'>")
+        pushStr(&mut body, atom.body.asStr())
+        pushStr(&mut body, "</g>")
+        var above = atom.above
+        var below = atom.below
+        if (hasSup) {
+          const sx = (w - supBox.width) / 2
+          const sy = atom.above + supBox.below + 2
+          pushStr(&mut body, "<g transform='translate(")
+          pushU64(&mut body, sx)
+          pushStr(&mut body, ",-")
+          pushU64(&mut body, sy)
+          pushStr(&mut body, ")'>")
+          pushStr(&mut body, supBox.body.asStr())
+          pushStr(&mut body, "</g>")
+          above = sy + supBox.above
+        }
+        if (hasSub) {
+          const bx = (w - subBox.width) / 2
+          const by = atom.below + subBox.above + 2
+          pushStr(&mut body, "<g transform='translate(")
+          pushU64(&mut body, bx)
+          pushByte(&mut body, ',')
+          pushU64(&mut body, by)
+          pushStr(&mut body, ")'>")
+          pushStr(&mut body, subBox.body.asStr())
+          pushStr(&mut body, "</g>")
+          below = by + subBox.below
+        }
+        atom = MathBox { .width = w, .above = above, .below = below, .body = body, .limits = false }
+      } else {
+        pushStr(&mut body, atom.body.asStr())
+        var extraW: u64 = 0
+        var above = atom.above
+        var below = atom.below
+        if (hasSup) {
+          const supLift = (fontSize * 46) / 100
+          pushStr(&mut body, "<g transform='translate(")
+          pushU64(&mut body, atom.width)
+          pushStr(&mut body, ",-")
+          pushU64(&mut body, supLift)
+          pushStr(&mut body, ")'>")
+          pushStr(&mut body, supBox.body.asStr())
+          pushStr(&mut body, "</g>")
+          if (supBox.width > extraW) extraW = supBox.width
+          if (supLift + supBox.above > above) above = supLift + supBox.above
+        }
+        if (hasSub) {
+          const subDrop = (fontSize * 30) / 100
+          pushStr(&mut body, "<g transform='translate(")
+          pushU64(&mut body, atom.width)
+          pushByte(&mut body, ',')
+          pushU64(&mut body, subDrop)
+          pushStr(&mut body, ")'>")
+          pushStr(&mut body, subBox.body.asStr())
+          pushStr(&mut body, "</g>")
+          if (subBox.width > extraW) extraW = subBox.width
+          if (subDrop + subBox.below > below) below = subDrop + subBox.below
+        }
+        atom = MathBox { .width = atom.width + extraW, .above = above, .below = below, .body = body, .limits = false }
+      }
+    }
+    _ = items.push(atom)
+  }
+  return renderRow(a, &items, 2)
+}
+
+/// Render LaTeX expression to untinted SVG (sentinel `#111111` ink). Returns empty ByteBuf on failure.
+pub fn renderMathSvg(a: AllocRef, expr: str, display: bool) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  const trimmed = trim(expr)
+  if (trimmed.len == 0 || trimmed.len > MAX_MATH_BYTES) return out
+  const fontSize: u64 = display ? 20u64 : 16u64
+  var box = typesetExpr(a, trimmed, fontSize, display, "#111111", 0)
+  if (box.width == 0 || box.width > 4096 || box.above + box.below > 1024 || box.body.len() > MAX_SVG_BODY) {
+    return out
+  }
+  const padX: u64 = 6
+  const padY: u64 = 4
+  const svgW = box.width + padX * 2
+  const svgH = box.above + box.below + padY * 2
+  const baseY = padY + box.above
+  beginSvg(&mut out, svgW, svgH)
+  pushStr(&mut out, "<g transform='translate(")
+  pushU64(&mut out, padX)
+  pushByte(&mut out, ',')
+  pushU64(&mut out, baseY)
+  pushStr(&mut out, ")'>")
+  pushStr(&mut out, box.body.asStr())
+  pushStr(&mut out, "</g>")
+  endSvg(&mut out)
+  return out
+}

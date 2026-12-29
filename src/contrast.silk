@@ -1,0 +1,105 @@
+// WCAG 2.2 solid sRGB luminance and 34-pair contrast reporting (`contrast`).
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.math
+import strutil { isAsciiHex, hexVal, pushStr, pushByte, pushU64, pushF64Fixed, pushJsonEscaped }
+
+pub struct ContrastCheck {
+  pub foreground: str,
+  pub background: str,
+  pub isIcon: bool,
+  pub ratio: f64,
+  pub aa: bool,
+  pub aaa: bool,
+}
+
+pub fn isValidHexColor(s: str) -> bool {
+  if (s.len != 7 || s[0] != '#') return false
+  for (var i: usize = 1; i < 7; i++) {
+    if (!isAsciiHex(s[i])) return false
+  }
+  return true
+}
+
+fn channelLinear(byteVal: u8) -> f64 {
+  const c = @cast<f64>(byteVal) / 255.0
+  if (c <= 0.04045) return c / 12.92
+  return math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+pub fn relativeLuminance(hex: str) -> f64 {
+  if (!isValidHexColor(hex)) return 0.0
+  const r = (hexVal(hex[1]) << 4) | hexVal(hex[2])
+  const g = (hexVal(hex[3]) << 4) | hexVal(hex[4])
+  const b = (hexVal(hex[5]) << 4) | hexVal(hex[6])
+  return 0.2126 * channelLinear(r) + 0.7152 * channelLinear(g) + 0.0722 * channelLinear(b)
+}
+
+pub fn contrastRatio(fgHex: str, bgHex: str) -> f64 {
+  const l1 = relativeLuminance(fgHex)
+  const l2 = relativeLuminance(bgHex)
+  const hi = (l1 > l2) ? l1 : l2
+  const lo = (l1 > l2) ? l2 : l1
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn makeCheck(fgName: str<'static>, fgHex: str, bgName: str<'static>, bgHex: str, isIcon: bool) -> ContrastCheck {
+  const r = contrastRatio(fgHex, bgHex)
+  const aa = isIcon ? (r >= 3.0) : (r >= 4.5)
+  const aaa = isIcon ? false : (r >= 7.0)
+  return ContrastCheck {
+    .foreground = fgName,
+    .background = bgName,
+    .isIcon = isIcon,
+    .ratio = r,
+    .aa = aa,
+    .aaa = aaa,
+  }
+}
+
+/// Sort failing checks first, then ascending contrast ratio (exact FullBleed order).
+pub fn sortChecks(checks: &mut Vec<ContrastCheck>) {
+  const n = checks.len()
+  if (n <= 1) return
+  var sl = checks.asMutSlice()
+  for (var i: usize = 1; i < n; i++) {
+    const key = sl[i]
+    var j = i
+    while (j > 0) {
+      const prev = sl[j - 1]
+      const prevAfter = (prev.aa && !key.aa) || (prev.aa == key.aa && prev.ratio > key.ratio)
+      if (!prevAfter) break
+      sl[j] = prev
+      j -= 1
+    }
+    sl[j] = key
+  }
+}
+
+pub fn writeChecksJson(buf: &mut ByteBuf, checks: &Vec<ContrastCheck>) {
+  pushByte(buf, '[')
+  const sl = checks.asSlice()
+  for (var i: usize = 0; i < sl.len; i++) {
+    if (i > 0) pushByte(buf, ',')
+    const c = sl[i]
+    pushStr(buf, "{\"foreground\":")
+    pushJsonEscaped(buf, c.foreground)
+    pushStr(buf, ",\"background\":")
+    pushJsonEscaped(buf, c.background)
+    pushStr(buf, ",\"kind\":")
+    pushStr(buf, c.isIcon ? "\"icon\"" : "\"text\"")
+    pushStr(buf, ",\"ratio\":")
+    pushF64Fixed(buf, c.ratio, 2)
+    pushStr(buf, ",\"aa\":")
+    pushStr(buf, c.aa ? "true" : "false")
+    pushStr(buf, ",\"aaa\":")
+    if (c.isIcon) {
+      pushStr(buf, "null")
+    } else {
+      pushStr(buf, c.aaa ? "true" : "false")
+    }
+    pushByte(buf, '}')
+  }
+  pushByte(buf, ']')
+}

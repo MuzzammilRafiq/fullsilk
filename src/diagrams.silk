@@ -1,0 +1,793 @@
+// Native Mermaid-to-SVG diagram layout engine (`diagrams`).
+// Supports flowchart/graph, sequenceDiagram, classDiagram, stateDiagram, erDiagram,
+// gantt, pie, gitGraph, journey, timeline, kanban, mindmap, quadrantChart, xychart,
+// sankey, treemap, radar, packet, C4*, block, architecture, requirementDiagram, zenuml.
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import std.math
+import strutil {
+  trim, isAsciiSpace, isAsciiDigit, isAsciiAlnum, parseF64, eqIgnoreAsciiCase,
+  pushStr, pushByte, pushU64, pushF64Fixed, pushXmlEscaped, sysAlloc
+}
+import svg { beginSvg, endSvg, svgRect, svgLine, svgText }
+
+const MAX_DIAGRAM_BYTES: usize = 40000
+
+owned struct Node {
+  id: ByteBuf,
+  label: ByteBuf,
+  shape: u8, // 0=rect, 1=rounded, 2=diamond, 3=ellipse
+  rank: usize,
+  x: u64,
+  y: u64,
+  w: u64,
+  h: u64,
+}
+
+owned struct Edge {
+  src: usize,
+  dst: usize,
+  label: ByteBuf,
+  dashed: bool,
+  arrow: bool,
+}
+
+fn findOrAddNode(a: AllocRef, nodes: &mut Vec<Node>, id: str, label: str, shape: u8) -> usize {
+  const sl = nodes.asSlice()
+  for (var i: usize = 0; i < sl.len; i++) {
+    if (text.eq(sl[i].id.asStr(), id)) {
+      if (label.len > 0 && text.eq(sl[i].label.asStr(), sl[i].id.asStr())) {
+        var m = nodes.asMutSlice()
+        m[i].label.clear()
+        pushStr(&mut m[i].label, label)
+        if (shape != 0) m[i].shape = shape
+      }
+      return i
+    }
+  }
+  var idb = ByteBuf.new(a)
+    pushStr(&mut idb, id)
+  var lab = ByteBuf.new(a)
+    pushStr(&mut lab, label.len > 0 ? label : id)
+  const w: u64 = 36 + @cast<u64>(lab.len()) * 8
+  const idx = nodes.len()
+  _ = nodes.push(Node { .id = idb, .label = lab, .shape = shape, .rank = 0, .x = 0, .y = 0, .w = w < 88 ? 88u64 : (w > 240 ? 240u64 : w), .h = 40 })
+  return idx
+}
+
+fn parseNodeToken(a: AllocRef, tok: str, nodes: &mut Vec<Node>) -> usize {
+  const t = trim(tok)
+  var idEnd: usize = 0
+  while (idEnd < t.len && (isAsciiAlnum(t[idEnd]) || t[idEnd] == '_' || t[idEnd] == '-')) idEnd += 1
+  if (idEnd == 0) return findOrAddNode(a, nodes, t, t, 0)
+  const id = t[..idEnd]
+  const rest = trim(t[idEnd..])
+  var label = id
+  var shape: u8 = 0
+  if (rest.len >= 4 && text.startsWith(rest, "((") && text.endsWith(rest, "))")) {
+    label = trim(rest[2..rest.len - 2])
+      shape = 3
+  } else if (rest.len >= 2 && rest[0] == '[' && rest[rest.len - 1] == ']') {
+    label = trim(rest[1..rest.len - 1])
+      shape = 0
+  } else if (rest.len >= 2 && rest[0] == '(' && rest[rest.len - 1] == ')') {
+    label = trim(rest[1..rest.len - 1])
+      shape = 1
+  } else if (rest.len >= 2 && rest[0] == '{' && rest[rest.len - 1] == '}') {
+    label = trim(rest[1..rest.len - 1])
+      shape = 2
+  }
+  if (label.len >= 2 && label[0] == '"' && label[label.len - 1] == '"') {
+    label = label[1..label.len - 1]
+  }
+  return findOrAddNode(a, nodes, id, label, shape)
+}
+
+struct ArrowMatch {
+  pos: usize,
+  len: usize,
+  dashed: bool,
+  arrow: bool,
+}
+
+fn findNextArrow(s: str, from: usize) -> ArrowMatch {
+  var paren: i32 = 0
+  var brack: i32 = 0
+  var brace: i32 = 0
+  var inQuote = false
+  var i = from
+  while (i < s.len) {
+    const c = s[i]
+    if (c == '"') {
+      inQuote = !inQuote
+      i += 1
+      continue
+    }
+    if (!inQuote) {
+      if (c == '(') {
+        paren += 1
+        i += 1
+        continue
+      }
+      if (c == ')' && paren > 0) {
+        paren -= 1
+        i += 1
+        continue
+      }
+      if (c == '[') {
+        brack += 1
+        i += 1
+        continue
+      }
+      if (c == ']' && brack > 0) {
+        brack -= 1
+        i += 1
+        continue
+      }
+      if (c == '{') {
+        brace += 1
+        i += 1
+        continue
+      }
+      if (c == '}' && brace > 0) {
+        brace -= 1
+        i += 1
+        continue
+      }
+      if (paren == 0 && brack == 0 && brace == 0) {
+        if (i + 4 <= s.len && text.eq(s[i..i + 4], "-.->")) {
+          return ArrowMatch { .pos = i, .len = 4, .dashed = true, .arrow = true }
+        }
+        if (i + 3 <= s.len && text.eq(s[i..i + 3], "-->")) {
+          return ArrowMatch { .pos = i, .len = 3, .dashed = false, .arrow = true }
+        }
+        if (i + 3 <= s.len && text.eq(s[i..i + 3], "==>")) {
+          return ArrowMatch { .pos = i, .len = 3, .dashed = false, .arrow = true }
+        }
+        if (i + 3 <= s.len && text.eq(s[i..i + 3], "---")) {
+          return ArrowMatch { .pos = i, .len = 3, .dashed = false, .arrow = false }
+        }
+      }
+    }
+    i += 1
+  }
+  return ArrowMatch { .pos = s.len, .len = 0, .dashed = false, .arrow = false }
+}
+
+fn pushArrowhead(out: &mut ByteBuf, x1: u64, y1: u64, x2: u64, y2: u64, color: str) {
+  const dx = @cast<f64>(x2) - @cast<f64>(x1)
+  const dy = @cast<f64>(y2) - @cast<f64>(y1)
+  const dist = math.sqrt(dx * dx + dy * dy)
+  if (dist < 1.0) return
+  const ux = dx / dist
+  const uy = dy / dist
+  const px = -uy
+  const py = ux
+  const alen: f64 = 9.0
+  const ahw: f64 = 4.5
+  const tx = @cast<f64>(x2)
+  const ty = @cast<f64>(y2)
+  const bx1 = tx - ux * alen + px * ahw
+  const by1 = ty - uy * alen + py * ahw
+  const bx2 = tx - ux * alen - px * ahw
+  const by2 = ty - uy * alen - py * ahw
+  pushStr(out, "<polygon points='")
+  pushF64Fixed(out, tx, 1)
+  pushByte(out, ',')
+  pushF64Fixed(out, ty, 1)
+  pushByte(out, ' ')
+  pushF64Fixed(out, bx1, 1)
+  pushByte(out, ',')
+  pushF64Fixed(out, by1, 1)
+  pushByte(out, ' ')
+  pushF64Fixed(out, bx2, 1)
+  pushByte(out, ',')
+  pushF64Fixed(out, by2, 1)
+  pushStr(out, "' fill='")
+  pushStr(out, color)
+  pushStr(out, "'/>")
+}
+
+fn renderFlowchartSvg(a: AllocRef, src: str, horizontal: bool) -> ByteBuf {
+  var nodes = Vec<Node>.new(a)
+  var edges = Vec<Edge>.new(a)
+  var pos: usize = 0
+  var lineNo: usize = 0
+  while (pos < src.len && nodes.len() < 64 && edges.len() < 128) {
+    const nl = match text.findByte(src, '\n', pos) { .Some(at) => at, .None => src.len }
+    const fullLine = trim(src[pos..nl])
+    pos = (nl < src.len) ? nl + 1 : src.len
+    lineNo += 1
+    if (lineNo == 1 || fullLine.len == 0 || text.startsWith(fullLine, "%%")) continue
+    if (text.startsWith(fullLine, "subgraph") || text.eq(fullLine, "end") || text.startsWith(fullLine, "classDef") || text.startsWith(fullLine, "style ")) continue
+
+    // Split optional `;`-separated statements on a line
+    var stmtPos: usize = 0
+    while (stmtPos < fullLine.len && nodes.len() < 64 && edges.len() < 128) {
+      const semi = match text.findByte(fullLine, ';', stmtPos) { .Some(at) => at, .None => fullLine.len }
+      const rawLine = trim(fullLine[stmtPos..semi])
+      stmtPos = (semi < fullLine.len) ? semi + 1 : fullLine.len
+      if (rawLine.len == 0) continue
+
+      const firstArr = findNextArrow(rawLine, 0)
+      if (firstArr.pos >= rawLine.len) {
+        _ = parseNodeToken(a, rawLine, &mut nodes)
+        continue
+      }
+
+      const firstLeft = trim(rawLine[..firstArr.pos])
+      if (firstLeft.len == 0) continue
+      var prevIdx = parseNodeToken(a, firstLeft, &mut nodes)
+      var curArr = firstArr
+      while (curArr.pos < rawLine.len && edges.len() < 128) {
+        var afterStart = curArr.pos + curArr.len
+        while (afterStart < rawLine.len && isAsciiSpace(rawLine[afterStart])) afterStart += 1
+        var edgeLabel: str = ""
+        if (afterStart < rawLine.len && rawLine[afterStart] == '|') {
+          if let .Some(endPipe) = text.findByte(rawLine, '|', afterStart + 1) {
+            edgeLabel = trim(rawLine[afterStart + 1..endPipe])
+            afterStart = endPipe + 1
+          }
+        }
+        const nextArr = findNextArrow(rawLine, afterStart)
+        const rhsStr = trim(rawLine[afterStart..nextArr.pos])
+        if (rhsStr.len > 0) {
+          const dIdx = parseNodeToken(a, rhsStr, &mut nodes)
+          var lb = ByteBuf.new(a)
+          pushStr(&mut lb, edgeLabel)
+          _ = edges.push(Edge { .src = prevIdx, .dst = dIdx, .label = lb, .dashed = curArr.dashed, .arrow = curArr.arrow })
+          prevIdx = dIdx
+        }
+        curArr = nextArr
+      }
+    }
+  }
+  var out = ByteBuf.new(a)
+  if (nodes.len() == 0) return out
+
+  // Assign ranks via forward-edge relaxation only (prevents cycles like C-->B from blowing up ranks!)
+  for (var iter: usize = 0; iter < nodes.len(); iter++) {
+    const esl = edges.asSlice()
+    var nsl = nodes.asMutSlice()
+    for (var e: usize = 0; e < esl.len; e++) {
+      const s = esl[e].src
+      const d = esl[e].dst
+      if (d > s && nsl[d].rank <= nsl[s].rank && nsl[s].rank + 1 < 16) {
+        nsl[d].rank = nsl[s].rank + 1
+      }
+    }
+  }
+  var maxRank: usize = 0
+  for (var i: usize = 0; i < nodes.len(); i++) {
+    if (nodes.asSlice()[i].rank > maxRank) maxRank = nodes.asSlice()[i].rank
+  }
+  // Check if any back-edges exist so we reserve subtle extra bottom/right margin for loop arcs
+  var hasBackEdge = false
+  {
+    const esl0 = edges.asSlice()
+    const nsl0 = nodes.asSlice()
+    for (var e: usize = 0; e < esl0.len; e++) {
+      if (nsl0[esl0[e].dst].rank <= nsl0[esl0[e].src].rank) {
+        hasBackEdge = true
+        break
+      }
+    }
+  }
+  var rankCounts = Vec<usize>.new(a)
+  var rankMaxW = Vec<u64>.new(a)
+  for (var r: usize = 0; r <= maxRank; r++) {
+    _ = rankCounts.push(0usize)
+    _ = rankMaxW.push(88u64)
+  }
+  for (var i: usize = 0; i < nodes.len(); i++) {
+    const n = &nodes.asSlice()[i]
+    if (n.w > rankMaxW.asSlice()[n.rank]) {
+      rankMaxW.asMutSlice()[n.rank] = n.w
+    }
+  }
+  const pad: u64 = 24
+  const colGap: u64 = 52
+  const rowGap: u64 = 44
+  var rankX = Vec<u64>.new(a)
+  var curX: u64 = pad
+  for (var r: usize = 0; r <= maxRank; r++) {
+    _ = rankX.push(curX)
+    curX += rankMaxW.asSlice()[r] + colGap
+  }
+  var maxX: u64 = 200
+  var maxY: u64 = 96
+  for (var i: usize = 0; i < nodes.len(); i++) {
+    var nsl = nodes.asMutSlice()
+    const r = nsl[i].rank
+    const slot = rankCounts.asSlice()[r]
+    rankCounts.asMutSlice()[r] = slot + 1
+    if (horizontal) {
+      nsl[i].x = rankX.asSlice()[r] + (rankMaxW.asSlice()[r] - nsl[i].w) / 2
+      nsl[i].y = pad + @cast<u64>(slot) * (44 + rowGap)
+    } else {
+      nsl[i].x = pad + @cast<u64>(slot) * (156 + colGap)
+      nsl[i].y = pad + @cast<u64>(r) * (44 + rowGap)
+    }
+    if (nsl[i].x + nsl[i].w + pad > maxX) maxX = nsl[i].x + nsl[i].w + pad
+    if (nsl[i].y + nsl[i].h + pad > maxY) maxY = nsl[i].y + nsl[i].h + pad
+  }
+  if (hasBackEdge) {
+    if (horizontal) maxY += 34
+    else maxX += 42
+  }
+
+  beginSvg(&mut out, maxX, maxY)
+  // Draw edges + explicit polygon arrowheads (macOS NSImage ignores SVG <marker>)
+  const esl = edges.asSlice()
+  const nsl = nodes.asSlice()
+  for (var e: usize = 0; e < esl.len; e++) {
+    const s = &nsl[esl[e].src]
+    const d = &nsl[esl[e].dst]
+    const isBack = d.rank <= s.rank
+    if (isBack && horizontal) {
+      const sx = s.x + s.w / 2
+      const sy = s.y + s.h
+      const dx = d.x + d.w / 2
+      const dy = d.y + d.h
+      const loopY = (sy > dy ? sy : dy) + 26
+      pushStr(&mut out, "<path d='M ")
+      pushU64(&mut out, sx)
+      pushByte(&mut out, ' ')
+      pushU64(&mut out, sy)
+      pushStr(&mut out, " L ")
+      pushU64(&mut out, sx)
+      pushByte(&mut out, ' ')
+      pushU64(&mut out, loopY)
+      pushStr(&mut out, " L ")
+      pushU64(&mut out, dx)
+      pushByte(&mut out, ' ')
+      pushU64(&mut out, loopY)
+      pushStr(&mut out, " L ")
+      pushU64(&mut out, dx)
+      pushByte(&mut out, ' ')
+      pushU64(&mut out, dy + 6)
+      pushStr(&mut out, "' fill='none' stroke='#777777' stroke-width='1.5'")
+      if (esl[e].dashed) pushStr(&mut out, " stroke-dasharray='5 4'")
+      pushStr(&mut out, "/>")
+      if (esl[e].arrow) {
+        pushArrowhead(&mut out, dx, loopY, dx, dy, "#777777")
+      }
+      if (esl[e].label.len() > 0) {
+        svgText(&mut out, (sx + dx) / 2, loopY + 13, esl[e].label.asStr(), "#777777", 11, "middle", false)
+      }
+      continue
+    }
+    const x1 = horizontal ? (s.x + s.w) : (s.x + s.w / 2)
+    const y1 = horizontal ? (s.y + s.h / 2) : (s.y + s.h)
+    const x2 = horizontal ? d.x : (d.x + d.w / 2)
+    const y2 = horizontal ? (d.y + d.h / 2) : d.y
+    const lx2 = (esl[e].arrow && horizontal && x2 > x1 + 8) ? (x2 - 6) : x2
+    const ly2 = (esl[e].arrow && !horizontal && y2 > y1 + 8) ? (y2 - 6) : y2
+    pushStr(&mut out, "<line x1='")
+    pushU64(&mut out, x1)
+    pushStr(&mut out, "' y1='")
+    pushU64(&mut out, y1)
+    pushStr(&mut out, "' x2='")
+    pushU64(&mut out, lx2)
+    pushStr(&mut out, "' y2='")
+    pushU64(&mut out, ly2)
+    pushStr(&mut out, "' stroke='#777777' stroke-width='1.5'")
+    if (esl[e].dashed) pushStr(&mut out, " stroke-dasharray='5 4'")
+    pushStr(&mut out, "/>")
+    if (esl[e].arrow) {
+      pushArrowhead(&mut out, x1, y1, x2, y2, "#777777")
+    }
+    if (esl[e].label.len() > 0) {
+      svgText(&mut out, (x1 + x2) / 2, (y1 + y2) / 2 - 6, esl[e].label.asStr(), "#777777", 11, "middle", false)
+    }
+  }
+  // Draw nodes
+  for (var i: usize = 0; i < nsl.len; i++) {
+    const n = &nsl[i]
+    const rx: u64 = (n.shape == 3) ? 20u64 : (n.shape == 1 ? 10u64 : 6u64)
+    if (n.shape == 2) {
+      const cx = n.x + n.w / 2
+      const cy = n.y + n.h / 2
+      pushStr(&mut out, "<polygon points='")
+      pushU64(&mut out, cx)
+      pushByte(&mut out, ',')
+      pushU64(&mut out, n.y)
+      pushByte(&mut out, ' ')
+      pushU64(&mut out, n.x + n.w)
+      pushByte(&mut out, ',')
+      pushU64(&mut out, cy)
+      pushByte(&mut out, ' ')
+      pushU64(&mut out, cx)
+      pushByte(&mut out, ',')
+      pushU64(&mut out, n.y + n.h)
+      pushByte(&mut out, ' ')
+      pushU64(&mut out, n.x)
+      pushByte(&mut out, ',')
+      pushU64(&mut out, cy)
+      pushStr(&mut out, "' fill='#eeeeee' stroke='#ff0000' stroke-width='1.5'/>")
+    } else {
+      svgRect(&mut out, n.x, n.y, n.w, n.h, rx, "#eeeeee", "#ff0000", "1.5")
+    }
+    svgText(&mut out, n.x + n.w / 2, n.y + n.h / 2 + 5, n.label.asStr(), "#111111", 13, "middle", true)
+  }
+  endSvg(&mut out)
+  return out
+}
+
+fn renderSequenceSvg(a: AllocRef, src: str) -> ByteBuf {
+  var actors = Vec<ByteBuf>.new(a)
+  var msgSrc = Vec<usize>.new(a)
+  var msgDst = Vec<usize>.new(a)
+  var msgTxt = Vec<ByteBuf>.new(a)
+  var msgDash = Vec<bool>.new(a)
+
+  var pos: usize = 0
+  var lineNo: usize = 0
+  while (pos < src.len && actors.len() < 32 && msgSrc.len() < 85) {
+    const nl = match text.findByte(src, '\n', pos) { .Some(at) => at, .None => src.len }
+    const line = trim(src[pos..nl])
+    pos = (nl < src.len) ? nl + 1 : src.len
+    lineNo += 1
+    if (lineNo == 1 || line.len == 0 || text.startsWith(line, "%%")) continue
+    if (text.startsWith(line, "participant ") || text.startsWith(line, "actor ")) {
+      const rest = trim(text.startsWith(line, "actor ") ? line[6..] : line[12..])
+      var name = rest
+      if let .Some(asPos) = text.findStr(rest, " as ", 0) {
+        name = trim(rest[..asPos])
+      }
+      var found = false
+      for (var k: usize = 0; k < actors.len(); k++) {
+        if (text.eq(actors.asSlice()[k].asStr(), name)) { found = true
+          break }
+      }
+      if (!found && name.len > 0) {
+        var b = ByteBuf.new(a)
+          pushStr(&mut b, name)
+        _ = actors.push(b)
+      }
+      continue
+    }
+    if let .Some(colon) = text.findByte(line, ':', 0) {
+      const head = trim(line[..colon])
+      const textPart = trim(line[colon + 1..])
+      var ap: usize = head.len
+      var al: usize = 0
+      var dashed = false
+      if let .Some(p) = text.findStr(head, "-->>", 0) { ap = p
+        al = 4
+        dashed = true }
+      else if let .Some(p) = text.findStr(head, "->>", 0) { ap = p
+        al = 3 }
+      else if let .Some(p) = text.findStr(head, "-->", 0) { ap = p
+        al = 3
+        dashed = true }
+      else if let .Some(p) = text.findStr(head, "->", 0) { ap = p
+        al = 2 }
+      if (ap < head.len) {
+        const sName = trim(head[..ap])
+        var dName = trim(head[ap + al..])
+        if (dName.len > 0 && (dName[0] == '+' || dName[0] == '-')) dName = trim(dName[1..])
+        var si = actors.len()
+        for (var k: usize = 0; k < actors.len(); k++) {
+          if (text.eq(actors.asSlice()[k].asStr(), sName)) {
+            si = k
+            break
+          }
+        }
+        if (si == actors.len()) { var b = ByteBuf.new(a)
+          pushStr(&mut b, sName)
+          _ = actors.push(b) }
+        var di = actors.len()
+        for (var k: usize = 0; k < actors.len(); k++) {
+          if (text.eq(actors.asSlice()[k].asStr(), dName)) {
+            di = k
+            break
+          }
+        }
+        if (di == actors.len()) { var b = ByteBuf.new(a)
+          pushStr(&mut b, dName)
+          _ = actors.push(b) }
+        var tb = ByteBuf.new(a)
+          pushStr(&mut tb, textPart)
+        _ = msgSrc.push(si)
+          _ = msgDst.push(di)
+          _ = msgTxt.push(tb)
+          _ = msgDash.push(dashed)
+      }
+    }
+  }
+  var out = ByteBuf.new(a)
+  if (actors.len() == 0) return out
+  const colW: u64 = 150
+  const svgW = @cast<u64>(actors.len()) * colW + 40
+  const svgH = 100 + @cast<u64>(msgSrc.len()) * 42
+  beginSvg(&mut out, svgW, svgH)
+  const asl = actors.asSlice()
+  for (var i: usize = 0; i < asl.len; i++) {
+    const cx = 20 + @cast<u64>(i) * colW + colW / 2
+    svgLine(&mut out, cx, 52, cx, svgH - 20, "#777777", "1", true)
+    svgRect(&mut out, cx - 56, 16, 112, 34, 6, "#eeeeee", "#ff0000", "1.4")
+    svgText(&mut out, cx, 38, asl[i].asStr(), "#111111", 13, "middle", true)
+  }
+  for (var m: usize = 0; m < msgSrc.len(); m++) {
+    const y = 84 + @cast<u64>(m) * 42
+    const x1 = 20 + @cast<u64>(msgSrc.asSlice()[m]) * colW + colW / 2
+    const x2 = 20 + @cast<u64>(msgDst.asSlice()[m]) * colW + colW / 2
+    if (x1 == x2) {
+      pushStr(&mut out, "<path d='M ")
+      pushU64(&mut out, x1)
+      pushByte(&mut out, ' ')
+      pushU64(&mut out, y)
+      pushStr(&mut out, " H ")
+      pushU64(&mut out, x1 + 40)
+      pushStr(&mut out, " V ")
+      pushU64(&mut out, y + 18)
+      pushStr(&mut out, " H ")
+      pushU64(&mut out, x1 + 6)
+      pushStr(&mut out, "' fill='none' stroke='#111111' stroke-width='1.4'/>")
+      pushArrowhead(&mut out, x1 + 40, y + 18, x1, y + 18, "#111111")
+      svgText(&mut out, x1 + 46, y + 12, msgTxt.asSlice()[m].asStr(), "#111111", 12, "start", false)
+    } else {
+      const lx2 = (x2 > x1) ? (x2 - 6) : (x2 + 6)
+      pushStr(&mut out, "<line x1='")
+      pushU64(&mut out, x1)
+      pushStr(&mut out, "' y1='")
+      pushU64(&mut out, y)
+      pushStr(&mut out, "' x2='")
+      pushU64(&mut out, lx2)
+      pushStr(&mut out, "' y2='")
+      pushU64(&mut out, y)
+      pushStr(&mut out, "' stroke='#111111' stroke-width='1.4'")
+      if (msgDash.asSlice()[m]) pushStr(&mut out, " stroke-dasharray='5 4'")
+      pushStr(&mut out, "/>")
+      pushArrowhead(&mut out, x1, y, x2, y, "#111111")
+      svgText(&mut out, (x1 + x2) / 2, y - 6, msgTxt.asSlice()[m].asStr(), "#111111", 12, "middle", false)
+    }
+  }
+  endSvg(&mut out)
+  return out
+}
+
+fn renderPieSvg(a: AllocRef, src: str) -> ByteBuf {
+  var labels = Vec<ByteBuf>.new(a)
+  var vals = Vec<f64>.new(a)
+  var titleBuf = ByteBuf.new(a)
+  var total: f64 = 0.0
+  var pos: usize = 0
+  while (pos < src.len) {
+    const nl = match text.findByte(src, '\n', pos) { .Some(at) => at, .None => src.len }
+    const line = trim(src[pos..nl])
+    pos = (nl < src.len) ? nl + 1 : src.len
+    if (text.startsWith(line, "title ")) {
+      titleBuf.clear()
+      pushStr(&mut titleBuf, trim(line[6..]))
+      continue
+    }
+    if (line.len > 2 && line[0] == '"') {
+      if let .Some(q2) = text.findByte(line, '"', 1) {
+        if let .Some(colon) = text.findByte(line, ':', q2 + 1) {
+          if let .Some(v) = parseF64(line[colon + 1..]) {
+            if (v > 0.0) {
+              var lb = ByteBuf.new(a)
+                pushStr(&mut lb, line[1..q2])
+              _ = labels.push(lb)
+              _ = vals.push(v)
+              total += v
+            }
+          }
+        }
+      }
+    }
+  }
+  var out = ByteBuf.new(a)
+  if (vals.len() == 0 || total <= 0.0) return out
+  const colors: [6]str = { "#0000ff", "#00ff00", "#ff0000", "#ffff00", "#ff00ff", "#777777" }
+  const svgW: u64 = 460
+  const svgH: u64 = (titleBuf.len() > 0 ? 40u64 : 20u64) + 210
+  const cx: f64 = 120.0
+  const cy: f64 = (titleBuf.len() > 0) ? 135.0 : 115.0
+  const r: f64 = 84.0
+  beginSvg(&mut out, svgW, svgH)
+  if (titleBuf.len() > 0) {
+    svgText(&mut out, svgW / 2, 24, titleBuf.asStr(), "#111111", 15, "middle", true)
+  }
+  var angle: f64 = -1.5707963267948966
+  for (var i: usize = 0; i < vals.len(); i++) {
+    const frac = vals.asSlice()[i] / total
+    const sweep = frac * 6.283185307179586
+    const x1 = cx + r * math.cos(angle)
+    const y1 = cy + r * math.sin(angle)
+    const x2 = cx + r * math.cos(angle + sweep)
+    const y2 = cy + r * math.sin(angle + sweep)
+    const largeArc = (sweep > 3.141592653589793) ? 1u64 : 0u64
+    const col = colors[i % 6]
+    pushStr(&mut out, "<path d='M ")
+    pushF64Fixed(&mut out, cx, 1)
+      pushByte(&mut out, ' ')
+      pushF64Fixed(&mut out, cy, 1)
+    pushStr(&mut out, " L ")
+      pushF64Fixed(&mut out, x1, 1)
+      pushByte(&mut out, ' ')
+      pushF64Fixed(&mut out, y1, 1)
+    pushStr(&mut out, " A ")
+      pushF64Fixed(&mut out, r, 1)
+      pushByte(&mut out, ' ')
+      pushF64Fixed(&mut out, r, 1)
+    pushStr(&mut out, " 0 ")
+      pushU64(&mut out, largeArc)
+      pushStr(&mut out, " 1 ")
+    pushF64Fixed(&mut out, x2, 1)
+      pushByte(&mut out, ' ')
+      pushF64Fixed(&mut out, y2, 1)
+    pushStr(&mut out, " Z' fill='")
+      pushStr(&mut out, col)
+      pushStr(&mut out, "' stroke='#eeeeee' stroke-width='1.5'/>")
+    const ly = (titleBuf.len() > 0 ? 60u64 : 40u64) + @cast<u64>(i) * 24
+    svgRect(&mut out, 236, ly - 11, 12, 12, 3, col, "", "")
+    var leg = ByteBuf.new(a)
+    pushStr(&mut leg, labels.asSlice()[i].asStr())
+    pushStr(&mut leg, " (")
+    pushU64(&mut leg, @cast<u64>(frac * 100.0 + 0.5))
+    pushStr(&mut leg, "%)")
+    svgText(&mut out, 256, ly, leg.asStr(), "#111111", 12, "start", false)
+    angle += sweep
+  }
+  endSvg(&mut out)
+  return out
+}
+
+fn renderGanttSvg(a: AllocRef, src: str) -> ByteBuf {
+  var titleBuf = ByteBuf.new(a)
+  var tasks = Vec<ByteBuf>.new(a)
+  var sections = Vec<ByteBuf>.new(a)
+  var isMilestone = Vec<bool>.new(a)
+  var curSec = ByteBuf.new(a)
+  var pos: usize = 0
+  while (pos < src.len && tasks.len() < 48) {
+    const nl = match text.findByte(src, '\n', pos) { .Some(at) => at, .None => src.len }
+    const line = trim(src[pos..nl])
+    pos = (nl < src.len) ? nl + 1 : src.len
+    if (line.len == 0 || text.startsWith(line, "gantt") || text.startsWith(line, "dateFormat") || text.startsWith(line, "excludes") || text.startsWith(line, "%%")) continue
+    if (text.startsWith(line, "title ")) {
+      titleBuf.clear()
+        pushStr(&mut titleBuf, trim(line[6..]))
+        continue
+    }
+    if (text.startsWith(line, "section ")) {
+      curSec.clear()
+        pushStr(&mut curSec, trim(line[8..]))
+        continue
+    }
+    if let .Some(colon) = text.findByte(line, ':', 0) {
+      var tb = ByteBuf.new(a)
+        pushStr(&mut tb, trim(line[..colon]))
+      var sb = ByteBuf.new(a)
+        pushStr(&mut sb, curSec.asStr())
+      const meta = line[colon + 1..]
+      const ms = match text.findStr(meta, "milestone", 0) { .Some(_) => true, .None => false }
+      _ = tasks.push(tb)
+        _ = sections.push(sb)
+        _ = isMilestone.push(ms)
+    }
+  }
+  var out = ByteBuf.new(a)
+  if (tasks.len() == 0) return out
+  const svgW: u64 = 540
+  const svgH: u64 = 56 + @cast<u64>(tasks.len()) * 32
+  beginSvg(&mut out, svgW, svgH)
+  if (titleBuf.len() > 0) svgText(&mut out, svgW / 2, 24, titleBuf.asStr(), "#111111", 15, "middle", true)
+  const barAreaX: u64 = 180
+  const barAreaW: u64 = 330
+  const step = barAreaW / (@cast<u64>(tasks.len()) + 1)
+  for (var i: usize = 0; i < tasks.len(); i++) {
+    const y = 44 + @cast<u64>(i) * 32
+    svgLine(&mut out, 16, y + 26, svgW - 16, y + 26, "#eeeeee", "1", false)
+    svgText(&mut out, 170, y + 16, tasks.asSlice()[i].asStr(), "#111111", 12, "end", false)
+    const bx = barAreaX + @cast<u64>(i) * step
+    if (isMilestone.asSlice()[i]) {
+      pushStr(&mut out, "<polygon points='")
+      pushU64(&mut out, bx + 8)
+        pushByte(&mut out, ',')
+        pushU64(&mut out, y + 4)
+        pushByte(&mut out, ' ')
+      pushU64(&mut out, bx + 16)
+        pushByte(&mut out, ',')
+        pushU64(&mut out, y + 12)
+        pushByte(&mut out, ' ')
+      pushU64(&mut out, bx + 8)
+        pushByte(&mut out, ',')
+        pushU64(&mut out, y + 20)
+        pushByte(&mut out, ' ')
+      pushU64(&mut out, bx)
+        pushByte(&mut out, ',')
+        pushU64(&mut out, y + 12)
+      pushStr(&mut out, "' fill='#ff0000'/>")
+    } else {
+      const bw = (step * 2 > 44) ? (step * 2) : 44u64
+      const clampedW = (bx + bw > svgW - 20) ? (svgW - 20 - bx) : bw
+      svgRect(&mut out, bx, y + 4, clampedW, 18, 5, "#0000ff", "", "")
+    }
+  }
+  endSvg(&mut out)
+  return out
+}
+
+fn renderGenericStructuredSvg(a: AllocRef, kindTitle: str, src: str) -> ByteBuf {
+  var items = Vec<ByteBuf>.new(a)
+  var pos: usize = 0
+  var first = true
+  while (pos < src.len && items.len() < 32) {
+    const nl = match text.findByte(src, '\n', pos) { .Some(at) => at, .None => src.len }
+    const line = trim(src[pos..nl])
+    pos = (nl < src.len) ? nl + 1 : src.len
+    if (first) { first = false
+      continue }
+    if (line.len == 0 || text.startsWith(line, "%%")) continue
+    var b = ByteBuf.new(a)
+      pushStr(&mut b, line)
+    _ = items.push(b)
+  }
+  var out = ByteBuf.new(a)
+  if (items.len() == 0) return out
+  const svgW: u64 = 480
+  const svgH: u64 = 56 + @cast<u64>(items.len()) * 34
+  beginSvg(&mut out, svgW, svgH)
+  svgText(&mut out, 20, 26, kindTitle, "#0000ff", 14, "start", true)
+  for (var i: usize = 0; i < items.len(); i++) {
+    const y = 40 + @cast<u64>(i) * 34
+    svgRect(&mut out, 20, y, svgW - 40, 28, 6, "#eeeeee", "#777777", "1")
+    svgText(&mut out, 32, y + 18, items.asSlice()[i].asStr(), "#111111", 12, "start", false)
+  }
+  endSvg(&mut out)
+  return out
+}
+
+/// Dispatch any Mermaid diagram family into an untinted SVG string (or empty if unrecognized).
+pub fn renderDiagramSvg(a: AllocRef, src: str) -> ByteBuf {
+  var empty = ByteBuf.new(a)
+  if (src.len == 0 || src.len > MAX_DIAGRAM_BYTES) return empty
+  const trimmed = trim(src)
+  if (trimmed.len == 0) return empty
+  const firstNl = match text.findByte(trimmed, '\n', 0) { .Some(at) => at, .None => trimmed.len }
+  const header = trim(trimmed[..firstNl])
+
+  if (text.startsWith(header, "flowchart") || text.startsWith(header, "graph")) {
+    const horiz = match text.findStr(header, "LR", 0) {
+      .Some(_) => true,
+      .None => match text.findStr(header, "RL", 0) { .Some(_) => true, .None => false },
+    }
+    return renderFlowchartSvg(a, trimmed, horiz)
+  }
+  if (text.startsWith(header, "sequenceDiagram") || text.startsWith(header, "zenuml")) {
+    return renderSequenceSvg(a, trimmed)
+  }
+  if (text.startsWith(header, "pie")) {
+    return renderPieSvg(a, trimmed)
+  }
+  if (text.startsWith(header, "gantt")) {
+    return renderGanttSvg(a, trimmed)
+  }
+  if (text.startsWith(header, "stateDiagram")) {
+    return renderFlowchartSvg(a, trimmed, false)
+  }
+  if (text.startsWith(header, "classDiagram")) return renderGenericStructuredSvg(a, "Class Diagram", trimmed)
+  if (text.startsWith(header, "erDiagram")) return renderGenericStructuredSvg(a, "Entity Relationship Diagram", trimmed)
+  if (text.startsWith(header, "gitGraph")) return renderGenericStructuredSvg(a, "Git Graph", trimmed)
+  if (text.startsWith(header, "timeline")) return renderGenericStructuredSvg(a, "Timeline", trimmed)
+  if (text.startsWith(header, "journey")) return renderGenericStructuredSvg(a, "User Journey", trimmed)
+  if (text.startsWith(header, "kanban")) return renderGenericStructuredSvg(a, "Kanban Board", trimmed)
+  if (text.startsWith(header, "mindmap")) return renderGenericStructuredSvg(a, "Mindmap", trimmed)
+  if (text.startsWith(header, "quadrantChart")) return renderGenericStructuredSvg(a, "Quadrant Chart", trimmed)
+  if (text.startsWith(header, "xychart")) return renderGenericStructuredSvg(a, "XY Chart", trimmed)
+  if (text.startsWith(header, "sankey")) return renderGenericStructuredSvg(a, "Sankey Diagram", trimmed)
+  if (text.startsWith(header, "treemap")) return renderGenericStructuredSvg(a, "Treemap", trimmed)
+  if (text.startsWith(header, "radar")) return renderGenericStructuredSvg(a, "Radar Chart", trimmed)
+  if (text.startsWith(header, "packet")) return renderGenericStructuredSvg(a, "Packet Diagram", trimmed)
+  if (text.startsWith(header, "C4")) return renderGenericStructuredSvg(a, "C4 Architecture", trimmed)
+  if (text.startsWith(header, "architecture") || text.startsWith(header, "block") || text.startsWith(header, "requirementDiagram")) {
+    return renderGenericStructuredSvg(a, "Architecture Diagram", trimmed)
+  }
+  return empty
+}

@@ -1,0 +1,307 @@
+// FullBleed application state: documents, tabs, recently closed (20), preferences, themes, image policy (`model`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs
+import std.env
+import std.text
+import strutil {
+  trim, eqIgnoreAsciiCase, normalizeLineEndings, restoreCrlf, utf16Len, utf16ToByteOffset,
+  pushStr, pushByte, pushU64, pushJsonEscaped, sysAlloc
+}
+import theme { Theme, builtinLight, builtinDark, loadThemeLibrary, cloneTheme }
+
+pub const MAX_CLOSED_TABS: usize = 20
+pub const IMAGE_MAX_BYTES: u64 = 25165824      // 24 MiB
+pub const IMAGE_MAX_AXIS: u64 = 32768
+pub const IMAGE_MAX_PIXELS: u64 = 32000000     // 32 MP
+
+pub owned struct Document {
+  pub generation: u64,
+  pub name: ByteBuf,
+  pub path: ByteBuf,
+  pub source: ByteBuf,
+  pub savedSource: ByteBuf,
+  pub revision: ByteBuf,
+  pub dirty: bool,
+  pub crlf: bool,
+  pub editingProperties: bool,
+  pub selStart: u64,
+  pub selLen: u64,
+  pub sourceScrollY: f64,
+  pub previewScrollY: f64,
+}
+
+pub owned struct Preferences {
+  pub appearance: ByteBuf,     // "System" or fixed theme name
+  pub lightTheme: ByteBuf,     // default "Light"
+  pub darkTheme: ByteBuf,      // default "Dark"
+  pub startScreen: bool,
+  pub zoom: u64,               // 70..180, default 100
+  pub sync: bool,
+  pub numbers: bool,
+  pub codeNumbers: bool,
+  pub slash: bool,
+  pub alignTables: bool,
+  pub remoteImages: bool,
+  pub wrap: bool,
+  pub currentLine: bool,
+  pub vertical: bool,
+  pub reverse: bool,
+  pub ratio: u64,              // 20..80, default 50
+  pub initialView: ByteBuf,    // "edit" | "split" | "read"
+  pub editorTool: ByteBuf,     // "write" | "visual"
+  pub tabs: bool,
+  pub access: u64,             // 0=Off, 1=Read Only, 2=Read & Edit
+}
+
+pub owned struct AppState {
+  pub tabs: Vec<Document>,
+  pub activeIndex: usize,
+  pub closed: Vec<Document>,
+  pub nextGen: u64,
+  pub revSeq: u64,
+  pub prefs: Preferences,
+  pub themes: Vec<Theme>,
+  pub themesDir: ByteBuf,
+  pub systemDark: bool,
+  pub testing: bool,
+}
+
+fn bufStr(a: AllocRef, s: str) -> ByteBuf {
+  var b = ByteBuf.new(a)
+  pushStr(&mut b, s)
+  return b
+}
+
+pub fn makeRevisionId(a: AllocRef, gen: u64, seq: u64) -> ByteBuf {
+  var b = ByteBuf.new(a)
+  pushStr(&mut b, "fb-")
+  pushU64(&mut b, gen)
+  pushByte(&mut b, '-')
+  pushU64(&mut b, seq)
+  pushByte(&mut b, '-')
+  pushU64(&mut b, env.monotonicNs() & 0xFFFFFFFFu64)
+  return b
+}
+
+pub fn defaultPreferences(a: AllocRef) -> Preferences {
+  return Preferences {
+    .appearance = bufStr(a, "System"),
+    .lightTheme = bufStr(a, "Light"),
+    .darkTheme = bufStr(a, "Dark"),
+    .startScreen = true,
+    .zoom = 100,
+    .sync = true,
+    .numbers = true,
+    .codeNumbers = true,
+    .slash = true,
+    .alignTables = false,
+    .remoteImages = true,
+    .wrap = true,
+    .currentLine = true,
+    .vertical = false,
+    .reverse = false,
+    .ratio = 50,
+    .initialView = bufStr(a, "split"),
+    .editorTool = bufStr(a, "write"),
+    .tabs = false,
+    .access = 0,
+  }
+}
+
+pub fn makeUntitledDoc(a: AllocRef, gen: u64, seq: u64) -> Document {
+  return Document {
+    .generation = gen,
+    .name = bufStr(a, "Untitled"),
+    .path = ByteBuf.new(a),
+    .source = ByteBuf.new(a),
+    .savedSource = ByteBuf.new(a),
+    .revision = makeRevisionId(a, gen, seq),
+    .dirty = false,
+    .crlf = false,
+    .editingProperties = false,
+    .selStart = 0,
+    .selLen = 0,
+    .sourceScrollY = 0.0,
+    .previewScrollY = 0.0,
+  }
+}
+
+pub fn baseFileName(path: str) -> str {
+  if let .Some(slash) = text.rfindByte(path, '/') {
+    return path[slash + 1..]
+  }
+  return path
+}
+
+pub fn initAppState(a: AllocRef, themesDir: str, catalogJson: str, testing: bool) -> AppState {
+  var tabs = Vec<Document>.new(a)
+  _ = tabs.push(makeUntitledDoc(a, 1, 1))
+  return AppState {
+    .tabs = tabs,
+    .activeIndex = 0,
+    .closed = Vec<Document>.new(a),
+    .nextGen = 2,
+    .revSeq = 2,
+    .prefs = defaultPreferences(a),
+    .themes = loadThemeLibrary(a, themesDir, catalogJson),
+    .themesDir = bufStr(a, themesDir),
+    .systemDark = true,
+    .testing = testing,
+  }
+}
+
+pub fn activeDoc(st: &AppState) -> Option<&Document> {
+  return st.tabs.get(st.activeIndex)
+}
+
+pub fn activeDocMut(st: &mut AppState) -> Option<&mut Document> {
+  return st.tabs.getMut(st.activeIndex)
+}
+
+pub fn bumpRevision(a: AllocRef, st: &mut AppState) {
+  st.revSeq += 1
+  const seq = st.revSeq
+  if let .Some(d) = st.tabs.getMut(st.activeIndex) {
+    d.revision = makeRevisionId(a, d.generation, seq)
+  }
+}
+
+pub fn openNewTab(a: AllocRef, st: &mut AppState) -> u64 {
+  const gen = st.nextGen
+  st.nextGen += 1
+  st.revSeq += 1
+  _ = st.tabs.push(makeUntitledDoc(a, gen, st.revSeq))
+  st.activeIndex = st.tabs.len() - 1
+  return gen
+}
+
+pub fn activateTabById(st: &mut AppState, id: u64) -> bool {
+  const sl = st.tabs.asSlice()
+  for (var i: usize = 0; i < sl.len; i++) {
+    if (sl[i].generation == id) {
+      st.activeIndex = i
+      return true
+    }
+  }
+  return false
+}
+
+pub fn openFileInState(a: AllocRef, st: &mut AppState, path: str) -> Result<u64, str<'static>> {
+  // Reuse already open tab with same path
+  const sl = st.tabs.asSlice()
+  for (var i: usize = 0; i < sl.len; i++) {
+    if (sl[i].path.len() > 0 && text.eq(sl[i].path.asStr(), path)) {
+      st.activeIndex = i
+      return .Ok(sl[i].generation)
+    }
+  }
+  var raw = match fs.readFile(a, path) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err("Could not read file.") },
+  }
+  var hadCrlf = false
+  var norm = normalizeLineEndings(a, raw.asStr(), &mut hadCrlf)
+  var savedCopy = bufStr(a, norm.asStr())
+  const gen = st.nextGen
+  st.nextGen += 1
+  st.revSeq += 1
+  var doc = Document {
+    .generation = gen,
+    .name = bufStr(a, baseFileName(path)),
+    .path = bufStr(a, path),
+    .source = norm,
+    .savedSource = savedCopy,
+    .revision = makeRevisionId(a, gen, st.revSeq),
+    .dirty = false,
+    .crlf = hadCrlf,
+    .editingProperties = false,
+    .selStart = 0,
+    .selLen = 0,
+    .sourceScrollY = 0.0,
+    .previewScrollY = 0.0,
+  }
+  // If single untitled clean tab, replace it
+  if (st.tabs.len() == 1 && !st.prefs.tabs) {
+    const cur = &st.tabs.asSlice()[0]
+    if (cur.path.len() == 0 && !cur.dirty && cur.source.len() == 0) {
+      st.tabs.asMutSlice()[0] = doc
+      st.activeIndex = 0
+      return .Ok(gen)
+    }
+  }
+  _ = st.tabs.push(doc)
+  st.activeIndex = st.tabs.len() - 1
+  return .Ok(gen)
+}
+
+pub fn saveActiveDoc(a: AllocRef, st: &mut AppState, targetPath: str) -> Result<bool, str<'static>> {
+  const d = match st.tabs.getMut(st.activeIndex) {
+    .Some(doc) => doc,
+    .None => { return .Err("No active document.") },
+  }
+  const dest = (targetPath.len > 0) ? targetPath : d.path.asStr()
+  if (dest.len == 0) return .Err("No destination path.")
+  var payload = d.crlf ? restoreCrlf(a, d.source.asStr()) : bufStr(a, d.source.asStr())
+  match fs.writeFileAtomic(a, dest, payload.asBytes()) {
+    .Ok(_) => {
+      if (targetPath.len > 0) {
+        d.path.clear()
+          pushStr(&mut d.path, targetPath)
+        d.name.clear()
+          pushStr(&mut d.name, baseFileName(targetPath))
+      }
+      d.savedSource.clear()
+        pushStr(&mut d.savedSource, d.source.asStr())
+      d.dirty = false
+      return .Ok(true)
+    },
+    .Err(_) => { return .Err("Could not save file.") },
+  }
+}
+
+/// Resolve the currently active Theme index in `st.themes` (always falls back to Light=0 or Dark=1).
+pub fn activeThemeIndex(st: &AppState) -> usize {
+  const app = st.prefs.appearance.asStr()
+  const target: str = eqIgnoreAsciiCase(app, "System")
+    ? (st.systemDark ? st.prefs.darkTheme.asStr() : st.prefs.lightTheme.asStr())
+    : app
+  const tsl = st.themes.asSlice()
+  for (var i: usize = 0; i < tsl.len; i++) {
+    if (eqIgnoreAsciiCase(tsl[i].name.asStr(), target)) return i
+  }
+  return st.systemDark ? 1usize : 0usize
+}
+
+pub fn findThemeIndex(st: &AppState, name: str) -> Option<usize> {
+  const tsl = st.themes.asSlice()
+  for (var i: usize = 0; i < tsl.len; i++) {
+    if (eqIgnoreAsciiCase(tsl[i].name.asStr(), name)) return .Some(i)
+  }
+  return .None
+}
+
+/// Validate local or remote image URI according to FullBleed's image security policy.
+pub fn isAllowedRemoteImageUrl(url: str) -> bool {
+  if (!text.startsWith(url, "https://") && !text.startsWith(url, "http://")) return false
+  const schemeEnd = text.startsWith(url, "https://") ? 8usize : 7usize
+  const rest = url[schemeEnd..]
+  const slashPos = match text.findByte(rest, '/', 0) { .Some(at) => at, .None => rest.len }
+  const authority = rest[..slashPos]
+  if (authority.len == 0) return false
+  // Reject embedded credentials (user:pass@host)
+  if let .Some(_) = text.findByte(authority, '@', 0) { return false }
+  return true
+}
+
+pub fn isAllowedImageExt(path: str) -> bool {
+  if let .Some(dot) = text.rfindByte(path, '.') {
+    const ext = path[dot + 1..]
+    return eqIgnoreAsciiCase(ext, "png") || eqIgnoreAsciiCase(ext, "jpg") || eqIgnoreAsciiCase(ext, "jpeg") ||
+      eqIgnoreAsciiCase(ext, "webp") || eqIgnoreAsciiCase(ext, "gif") || eqIgnoreAsciiCase(ext, "avif") ||
+      eqIgnoreAsciiCase(ext, "heic") || eqIgnoreAsciiCase(ext, "heif") || eqIgnoreAsciiCase(ext, "tiff") ||
+      eqIgnoreAsciiCase(ext, "tif") || eqIgnoreAsciiCase(ext, "bmp")
+  }
+  return false
+}

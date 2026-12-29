@@ -1,0 +1,341 @@
+// Unit tests for FullBleed Silk core engines, themes, editing, find, and model (`tests`).
+import std.testing { expectTrue, expectEqual, expectStrEqual }
+import std.fs
+import strutil { sysAlloc, utf16Len, displayWidth }
+import emoji { lookupEmoji }
+import contrast { isValidHexColor, contrastRatio }
+import theme { builtinLight, builtinDark, evaluateThemeContrast, themePreviewJson, isValidThemeName }
+import properties { findFrontMatter, parseProperties }
+import tables { splitPipeCells, formatTableAt, isInsideTableCell }
+import paste_html { htmlToMarkdown }
+import highlight { highlightCode, highlightJsonUtf16 }
+import math { renderMathSvg }
+import diagrams { renderDiagramSvg }
+import markdown { parsePage, pageToJson }
+import export_html { exportHtml }
+import editing { smartReturn, formatAction, filterSlashCommandsJson, documentStatsJson }
+import find { findAll, replaceAllText }
+import model { initAppState, openNewTab, activateTabById, isAllowedRemoteImageUrl, isAllowedImageExt }
+import agent { handleAgentRequest }
+import mcp { handleMcpLine, buildToolsListJson, mcpConfigJson }
+import std.collections.bytes { ByteBuf }
+import std.json { JsonDoc }
+import std.text
+
+fn containsStr(haystack: str, needle: str) -> bool {
+  return match text.findStr(haystack, needle, 0) {
+    .Some(_) => true,
+    .None => false,
+  }
+}
+
+fn countOccurrences(haystack: str, needle: str) -> usize {
+  if (needle.len == 0) return 0
+  var count: usize = 0
+  var pos: usize = 0
+  while (pos + needle.len <= haystack.len) {
+    if let .Some(at) = text.findStr(haystack, needle, pos) {
+      count += 1
+      pos = at + needle.len
+    } else {
+      break
+    }
+  }
+  return count
+}
+
+test "emoji lookup" {
+  if let .Some(g) = lookupEmoji("rocket") {
+    expectStrEqual(g, "🚀")
+  } else {
+    expectTrue(false)
+  }
+  if let .Some(g2) = lookupEmoji("sparkles") {
+    expectStrEqual(g2, "✨")
+  } else {
+    expectTrue(false)
+  }
+  if let .Some(_) = lookupEmoji("not_an_emoji_xyz") {
+    expectTrue(false)
+  }
+}
+
+test "wcag contrast and 34 theme checks for light and dark" {
+  const a = sysAlloc()
+  expectTrue(isValidHexColor("#ffffff"))
+  expectTrue(isValidHexColor("#1c1b22"))
+  expectTrue(!isValidHexColor("#fff"))
+  expectTrue(!isValidHexColor("112233"))
+  expectTrue(!isValidHexColor("#zzzzzz"))
+  const bw = contrastRatio("#ffffff", "#000000")
+  expectTrue(bw > 20.9 && bw < 21.1)
+
+  var dark = builtinDark(a)
+  var darkChecks = evaluateThemeContrast(a, &dark)
+  expectEqual(darkChecks.len(), 34usize)
+  var darkPrev = themePreviewJson(a, &dark)
+  expectTrue(darkPrev.len() > 200)
+
+  var light = builtinLight(a)
+  var lightChecks = evaluateThemeContrast(a, &light)
+  expectEqual(lightChecks.len(), 34usize)
+  expectTrue(light.dark == false)
+  expectTrue(dark.dark == true)
+
+  expectTrue(isValidThemeName("Meadow"))
+  expectTrue(!isValidThemeName("System"))
+  expectTrue(!isValidThemeName("../escape"))
+  expectTrue(!isValidThemeName("foo/bar"))
+  expectTrue(!isValidThemeName(""))
+}
+
+test "yaml frontmatter and properties" {
+  const a = sysAlloc()
+  const doc = "---\ntitle: FullSilk\nauthor: Ada\ntags: [silk, macos]\n---\n\n# Hello\n"
+  const fm = findFrontMatter(doc, false)
+  expectTrue(fm.found)
+  var rows = parseProperties(a, doc[fm.start..fm.end])
+  expectTrue(rows.len() >= 3)
+  // Without frontmatter
+  const plain = "# Just a heading\n\nBody text.\n"
+  const noFm = findFrontMatter(plain, false)
+  expectTrue(!noFm.found)
+}
+
+test "table format and cell detection" {
+  const a = sysAlloc()
+  const md = "| Name | Score |\n|---|---:|\n| Silk | 100 |\n"
+  var res = formatTableAt(a, md, 3)
+  expectTrue(res.changed)
+  expectTrue(isInsideTableCell(a, md, 3))
+  expectTrue(!isInsideTableCell(a, "Plain paragraph text", 5))
+  expectTrue(displayWidth("abc") == 3)
+}
+
+test "paste html to markdown and script sanitization" {
+  const a = sysAlloc()
+  var md = htmlToMarkdown(a, "<h1>Hello</h1><script>alert(1)</script><style>body{color:red}</style><p>This is <strong>bold</strong>, <em>italic</em>, and <a href=\"https://silklang.org\">Silk</a>.</p>")
+  expectTrue(containsStr(md.asStr(), "# Hello"))
+  expectTrue(containsStr(md.asStr(), "**bold**"))
+  expectTrue(containsStr(md.asStr(), "*italic*"))
+  expectTrue(containsStr(md.asStr(), "[Silk](https://silklang.org)"))
+  expectTrue(!containsStr(md.asStr(), "alert(1)"))
+  expectTrue(!containsStr(md.asStr(), "color:red"))
+}
+
+test "syntax highlight, math, and mermaid chained diagrams with polygon arrowheads" {
+  const a = sysAlloc()
+  var spans = highlightCode(a, "silk", "pub fn main() -> i32 { return 42 }")
+  expectTrue(spans.len() >= 4)
+  var hiJson = highlightJsonUtf16(a, "silk", "pub fn greet(name: str) -> str {\n  return \"Hi\"\n}\n")
+  match JsonDoc.parse(a, hiJson.asStr()) {
+    .Ok(_) => { expectTrue(true) },
+    .Err(_) => { expectTrue(false) },
+  }
+
+  var msvg = renderMathSvg(a, "\\frac{a^2 + b^2}{\\sqrt{c}}", true)
+  expectTrue(text.startsWith(msvg.asStr(), "<svg "))
+  var mInline = renderMathSvg(a, "\\alpha + \\beta = \\gamma", false)
+  expectTrue(text.startsWith(mInline.asStr(), "<svg "))
+
+  // Chained Mermaid flowchart: A(Draft) --> B(Review) --> C(Publish)
+  var chained = renderDiagramSvg(a, "flowchart LR\n  A(Draft) --> B(Review) --> C(Publish)\n")
+  expectTrue(text.startsWith(chained.asStr(), "<svg "))
+  expectTrue(containsStr(chained.asStr(), ">Draft<"))
+  expectTrue(containsStr(chained.asStr(), ">Review<"))
+  expectTrue(containsStr(chained.asStr(), ">Publish<"))
+  expectEqual(countOccurrences(chained.asStr(), "<polygon "), 2usize)
+  expectTrue(!containsStr(chained.asStr(), "<marker"))
+
+  // Sequence diagram uses polygon arrowheads (no <marker>)
+  var seq = renderDiagramSvg(a, "sequenceDiagram\n  Alice->>Bob: Hello\n  Bob-->>Alice: Hi\n")
+  expectTrue(text.startsWith(seq.asStr(), "<svg "))
+  expectTrue(containsStr(seq.asStr(), "Alice"))
+  expectTrue(containsStr(seq.asStr(), "Bob"))
+  expectTrue(countOccurrences(seq.asStr(), "<polygon ") >= 2)
+  expectTrue(!containsStr(seq.asStr(), "<marker"))
+
+  // Pie chart
+  var pie = renderDiagramSvg(a, "pie title Languages\n  \"Silk\" : 70\n  \"ObjC\" : 30\n")
+  expectTrue(text.startsWith(pie.asStr(), "<svg "))
+  expectTrue(containsStr(pie.asStr(), "Silk"))
+}
+
+test "markdown page, callouts, code blocks, and html export" {
+  const a = sysAlloc()
+  const md = "# Title\n\n- [x] Done :rocket:\n\n> [!NOTE]\n> Callout body\n\n```silk\npub fn x() {}\n```\n"
+  var page = parsePage(a, md, 1, false)
+  expectEqual(page.headings.len(), 1usize)
+  var json = pageToJson(a, &page)
+  match JsonDoc.parse(a, json.asStr()) {
+    .Ok(_) => { expectTrue(true) },
+    .Err(_) => { expectTrue(false) },
+  }
+  var html = exportHtml(a, "Title", md)
+  expectTrue(containsStr(html.asStr(), "<!DOCTYPE html>"))
+  expectTrue(containsStr(html.asStr(), "<h1>Title</h1>"))
+}
+
+test "all 5 bundled example documents parse and export cleanly" {
+  const a = sysAlloc()
+  const paths: [5]str = {
+    "examples/Playground.md",
+    "examples/Figures.md",
+    "examples/Formatting.md",
+    "examples/Highlighting.md",
+    "examples/Reading.md",
+  }
+  for (var i: usize = 0; i < 5; i++) {
+    match fs.readFile(a, paths[i]) {
+      .Ok(buf) => {
+        const src = buf.asStr()
+        expectTrue(src.len > 100)
+        var page = parsePage(a, src, @cast<u64>(i + 1), false)
+        expectTrue(page.headings.len() >= 1)
+        var json = pageToJson(a, &page)
+        match JsonDoc.parse(a, json.asStr()) {
+          .Ok(_) => { expectTrue(true) },
+          .Err(_) => { expectTrue(false) },
+        }
+        var html = exportHtml(a, paths[i], src)
+        expectTrue(containsStr(html.asStr(), "<!DOCTYPE html>"))
+        expectTrue(html.len() > 200)
+      },
+      .Err(_) => { expectTrue(false) },
+    }
+  }
+}
+
+test "editing smart return, formatting, slash commands, stats" {
+  const a = sysAlloc()
+  // Task continuation
+  var sr = smartReturn(a, "- [x] Done item", 15, 0)
+  expectTrue(sr.changed)
+  expectStrEqual(sr.text.asStr(), "\n- [ ] ")
+  // Empty bullet exits list
+  var emptyBullet = smartReturn(a, "- ", 2, 0)
+  expectTrue(emptyBullet.changed)
+  expectStrEqual(emptyBullet.text.asStr(), "")
+  // Numbered continuation with zero-padding
+  var num = smartReturn(a, "009. Ninth", 10, 0)
+  expectTrue(num.changed)
+  expectStrEqual(num.text.asStr(), "\n010. ")
+  // Blockquote continuation
+  var bq = smartReturn(a, "> Quoted line", 13, 0)
+  expectTrue(bq.changed)
+  expectStrEqual(bq.text.asStr(), "\n> ")
+  // Inline formatting actions
+  var bold = formatAction(a, "hello world", "bold", 0, 5)
+  expectTrue(bold.changed)
+  expectStrEqual(bold.text.asStr(), "**hello**")
+  var ital = formatAction(a, "hello", "italic", 0, 5)
+  expectStrEqual(ital.text.asStr(), "*hello*")
+  var code = formatAction(a, "foo", "code", 0, 3)
+  expectStrEqual(code.text.asStr(), "`foo`")
+  var mark = formatAction(a, "hi", "highlight", 0, 2)
+  expectStrEqual(mark.text.asStr(), "==hi==")
+  // Slash commands filtering
+  var slashAll = filterSlashCommandsJson(a, "")
+  match JsonDoc.parse(a, slashAll.asStr()) {
+    .Ok(_) => { expectTrue(true) },
+    .Err(_) => { expectTrue(false) },
+  }
+  var slash = filterSlashCommandsJson(a, "frontmatter")
+  expectTrue(containsStr(slash.asStr(), "\"properties\""))
+  // Stats
+  var stats = documentStatsJson(a, "one two three", 4)
+  expectTrue(containsStr(stats.asStr(), "\"words\":3"))
+}
+
+test "find and replace literal, case-sensitive, regex, and utf16 emoji offsets" {
+  const a = sysAlloc()
+  var err = ByteBuf.new(a)
+  var m = findAll(a, "Hello hello HELLO", "hello", false, false, &mut err)
+  expectEqual(m.len(), 3usize)
+  var mCase = findAll(a, "Hello hello HELLO", "hello", true, false, &mut err)
+  expectEqual(mCase.len(), 1usize)
+  var mEmoji = findAll(a, "🚀 hello", "hello", false, false, &mut err)
+  expectEqual(mEmoji.len(), 1usize)
+  // Rocket emoji is 2 UTF-16 code units + 1 space = offset 3
+  expectEqual(mEmoji.asSlice()[0].startUtf16, 3u64)
+  var rep = replaceAllText(a, "foo 123 bar 456", "[0-9]+", "[$0]", true, true)
+  expectStrEqual(rep.asStr(), "foo [123] bar [456]")
+}
+
+test "model tabs and image policy" {
+  const a = sysAlloc()
+  var st = initAppState(a, "/tmp/fb-nonexistent-themes-test", "", true)
+  const id2 = openNewTab(a, &mut st)
+  expectEqual(st.tabs.len(), 2usize)
+  expectTrue(activateTabById(&mut st, 1))
+  expectTrue(activateTabById(&mut st, id2))
+  expectTrue(isAllowedRemoteImageUrl("https://example.com/a.png"))
+  expectTrue(!isAllowedRemoteImageUrl("https://user:pass@example.com/a.png"))
+  expectTrue(!isAllowedRemoteImageUrl("file:///etc/passwd"))
+  expectTrue(isAllowedImageExt("photo.webp"))
+  expectTrue(isAllowedImageExt("photo.PNG"))
+  expectTrue(!isAllowedImageExt("diagram.svg"))
+  expectTrue(!isAllowedImageExt("script.exe"))
+}
+
+test "agent read-only, read-edit, revisions, overlap check, and theme-pair validation" {
+  const a = sysAlloc()
+  var st = initAppState(a, "/tmp/fb-nonexistent-themes-agent", "", true)
+  st.prefs.access = 1
+  var mDoc = false
+  var mTheme = false
+  var rList = handleAgentRequest(a, &mut st, "{\"op\":\"list\"}", &mut mDoc, &mut mTheme)
+  expectTrue(containsStr(rList.asStr(), "\"tabs\":["))
+  var rBlocked = handleAgentRequest(a, &mut st, "{\"op\":\"new\"}", &mut mDoc, &mut mTheme)
+  expectTrue(containsStr(rBlocked.asStr(), "Read only"))
+
+  st.prefs.access = 2
+  var rRead = handleAgentRequest(a, &mut st, "{\"op\":\"read\"}", &mut mDoc, &mut mTheme)
+  var rev = ByteBuf.new(a)
+  match JsonDoc.parse(a, rRead.asStr()) {
+    .Ok(doc) => {
+      if let .Some(rv) = doc.getStr(doc.root(), "revision") { _ = rev.pushStr(rv) }
+    },
+    .Err(_) => { expectTrue(false) },
+  }
+  var appReq = ByteBuf.new(a)
+  _ = appReq.pushStr("{\"op\":\"append\",\"revision\":\"")
+  _ = appReq.pushStr(rev.asStr())
+  _ = appReq.pushStr("\",\"text\":\"aaa\"}")
+  var rApp = handleAgentRequest(a, &mut st, appReq.asStr(), &mut mDoc, &mut mTheme)
+  expectTrue(mDoc)
+  var rev2 = ByteBuf.new(a)
+  match JsonDoc.parse(a, rApp.asStr()) {
+    .Ok(doc) => {
+      if let .Some(rv) = doc.getStr(doc.root(), "revision") { _ = rev2.pushStr(rv) }
+    },
+    .Err(_) => { expectTrue(false) },
+  }
+  // Overlapping "aa" in "aaa" must fail!
+  var repReq = ByteBuf.new(a)
+  _ = repReq.pushStr("{\"op\":\"replace\",\"revision\":\"")
+  _ = repReq.pushStr(rev2.asStr())
+  _ = repReq.pushStr("\",\"find\":\"aa\",\"text\":\"b\"}")
+  var rOverlap = handleAgentRequest(a, &mut st, repReq.asStr(), &mut mDoc, &mut mTheme)
+  expectTrue(containsStr(rOverlap.asStr(), "exactly once"))
+
+  // theme-pair rejects dark theme in light slot
+  var badPair = handleAgentRequest(a, &mut st, "{\"op\":\"theme-pair\",\"light\":\"Dark\",\"dark\":\"Dark\"}", &mut mDoc, &mut mTheme)
+  expectTrue(containsStr(badPair.asStr(), "\"error\""))
+}
+
+test "mcp initialize, tools/list counts, and errors" {
+  const a = sysAlloc()
+  var init = false
+  // tools/list before initialize -> -32002
+  var rPre = handleMcpLine(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", false, &mut init)
+  expectTrue(containsStr(rPre.asStr(), "-32002"))
+  var rInit = handleMcpLine(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", false, &mut init)
+  expectTrue(init)
+  expectTrue(containsStr(rInit.asStr(), "\"0.5.0\""))
+  var rToolsRO = buildToolsListJson(a, false)
+  var rToolsRW = buildToolsListJson(a, true)
+  expectTrue(rToolsRW.len() > rToolsRO.len())
+  var cfg = mcpConfigJson(a, "/Applications/FullSilk.app/Contents/Resources/fullsilk", 2)
+  expectTrue(containsStr(cfg.asStr(), "\"--edit\""))
+}

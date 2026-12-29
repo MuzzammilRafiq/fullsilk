@@ -1,0 +1,394 @@
+// FullBleed local agent protocol dispatcher (11 ops, access levels, revisions, UTF-16 selection) (`agent`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.json { JsonDoc, JsonId, JsonKind }
+import std.env
+import std.text
+import strutil {
+  trim, eqIgnoreAsciiCase, utf16Len, utf16ToByteOffset,
+  pushStr, pushByte, pushU64, pushJsonEscaped, sysAlloc
+}
+import theme {
+  Theme, cloneTheme, isValidThemeName, applyColorOverrides, themePreviewJson, saveCustomTheme
+}
+import model {
+  AppState, Document, activeDoc, activeDocMut, bumpRevision, openNewTab,
+  activateTabById, activeThemeIndex, findThemeIndex
+}
+
+fn errorJson(a: AllocRef, msg: str) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  pushStr(&mut out, "{\"error\":")
+  pushJsonEscaped(&mut out, msg)
+  pushByte(&mut out, '}')
+  return out
+}
+
+pub fn isReadOnlyOp(op: str) -> bool {
+  return text.eq(op, "list") || text.eq(op, "read") || text.eq(op, "themes") || text.eq(op, "theme_preview")
+}
+
+/// Dispatch a JSON agent request against `AppState` and return JSON reply.
+/// Sets `*mutatedDoc` / `*mutatedTheme` so the macOS UI host immediately syncs views.
+pub fn handleAgentRequest(
+  a: AllocRef,
+  st: &mut AppState,
+  reqJson: str,
+  mutatedDoc: &mut bool,
+  mutatedTheme: &mut bool,
+) -> ByteBuf {
+  *mutatedDoc = false
+  *mutatedTheme = false
+  if (st.prefs.access == 0) return errorJson(a, "Access is off.")
+
+  var doc = match JsonDoc.parse(a, reqJson) {
+    .Ok(d) => d,
+    .Err(_) => { return errorJson(a, "Invalid request.") },
+  }
+  const root = doc.root()
+  if (doc.kind(root) != JsonKind.Object) return errorJson(a, "Invalid request.")
+  const op = match doc.getStr(root, "op") {
+    .Some(s) => s,
+    .None => { return errorJson(a, "Invalid request.") },
+  }
+  if (!isReadOnlyOp(op) && st.prefs.access < 2) {
+    return errorJson(a, "Read only. Choose Read & Edit in Settings → General.")
+  }
+
+  // 1. list
+  if (text.eq(op, "list")) {
+    var out = ByteBuf.new(a)
+    const activeId = match activeDoc(st) { .Some(d) => d.generation, .None => 0u64 }
+    pushStr(&mut out, "{\"active\":")
+    pushU64(&mut out, activeId)
+    pushStr(&mut out, ",\"tabs\":[")
+    const tsl = st.tabs.asSlice()
+    for (var i: usize = 0; i < tsl.len; i++) {
+      if (i > 0) pushByte(&mut out, ',')
+      pushStr(&mut out, "{\"id\":")
+      pushU64(&mut out, tsl[i].generation)
+      pushStr(&mut out, ",\"name\":")
+      pushJsonEscaped(&mut out, tsl[i].name.asStr())
+      pushStr(&mut out, ",\"path\":")
+      pushJsonEscaped(&mut out, tsl[i].path.asStr())
+      pushStr(&mut out, ",\"dirty\":")
+      pushStr(&mut out, tsl[i].dirty ? "true" : "false")
+      pushByte(&mut out, '}')
+    }
+    pushStr(&mut out, "]}")
+    return out
+  }
+
+  // 2. read
+  if (text.eq(op, "read")) {
+    const d = match activeDoc(st) {
+      .Some(x) => x,
+      .None => { return errorJson(a, "No active document.") },
+    }
+    const src = d.source.asStr()
+    const total16 = utf16Len(src)
+    const from16 = (d.selStart <= total16) ? d.selStart : total16
+    const to16 = (from16 + d.selLen <= total16) ? (from16 + d.selLen) : total16
+    const bFrom = utf16ToByteOffset(src, from16)
+    const bTo = utf16ToByteOffset(src, to16)
+    const selText = (bTo >= bFrom && bTo <= src.len) ? src[bFrom..bTo] : ""
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, "{\"id\":")
+    pushU64(&mut out, d.generation)
+    pushStr(&mut out, ",\"name\":")
+    pushJsonEscaped(&mut out, d.name.asStr())
+    pushStr(&mut out, ",\"path\":")
+    pushJsonEscaped(&mut out, d.path.asStr())
+    pushStr(&mut out, ",\"dirty\":")
+    pushStr(&mut out, d.dirty ? "true" : "false")
+    pushStr(&mut out, ",\"revision\":")
+    pushJsonEscaped(&mut out, d.revision.asStr())
+    pushStr(&mut out, ",\"text\":")
+    pushJsonEscaped(&mut out, src)
+    pushStr(&mut out, ",\"selection\":{\"from\":")
+    pushU64(&mut out, from16)
+    pushStr(&mut out, ",\"to\":")
+    pushU64(&mut out, to16)
+    pushStr(&mut out, ",\"text\":")
+    pushJsonEscaped(&mut out, selText)
+    pushStr(&mut out, "}}")
+    return out
+  }
+
+  // 3. new
+  if (text.eq(op, "new")) {
+    _ = openNewTab(a, st)
+    *mutatedDoc = true
+    const d = match activeDoc(st) { .Some(x) => x, .None => { return errorJson(a, "Failed creating tab.") } }
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, "{\"id\":")
+    pushU64(&mut out, d.generation)
+    pushStr(&mut out, ",\"name\":")
+    pushJsonEscaped(&mut out, d.name.asStr())
+    pushStr(&mut out, ",\"path\":")
+    pushJsonEscaped(&mut out, d.path.asStr())
+    pushStr(&mut out, ",\"dirty\":")
+    pushStr(&mut out, d.dirty ? "true" : "false")
+    pushStr(&mut out, ",\"revision\":")
+    pushJsonEscaped(&mut out, d.revision.asStr())
+    pushByte(&mut out, '}')
+    return out
+  }
+
+  // 4. activate
+  if (text.eq(op, "activate")) {
+    const id = match doc.getU64(root, "id") {
+      .Some(v) => v,
+      .None => { return errorJson(a, "Expected tab id.") },
+    }
+    if (!activateTabById(st, id)) return errorJson(a, "Tab not found.")
+    *mutatedDoc = true
+    const d = match activeDoc(st) { .Some(x) => x, .None => { return errorJson(a, "Tab not found.") } }
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, "{\"id\":")
+    pushU64(&mut out, d.generation)
+    pushStr(&mut out, ",\"name\":")
+    pushJsonEscaped(&mut out, d.name.asStr())
+    pushStr(&mut out, ",\"path\":")
+    pushJsonEscaped(&mut out, d.path.asStr())
+    pushStr(&mut out, ",\"dirty\":")
+    pushStr(&mut out, d.dirty ? "true" : "false")
+    pushStr(&mut out, ",\"revision\":")
+    pushJsonEscaped(&mut out, d.revision.asStr())
+    pushByte(&mut out, '}')
+    return out
+  }
+
+  // 5. replace
+  if (text.eq(op, "replace")) {
+    const rev = match doc.getStr(root, "revision") { .Some(s) => s, .None => { return errorJson(a, "Missing revision.") } }
+    const findStr = match doc.getStr(root, "find") { .Some(s) => s, .None => { return errorJson(a, "Missing find.") } }
+    const repText = match doc.getStr(root, "text") { .Some(s) => s, .None => { return errorJson(a, "Missing text.") } }
+    if (findStr.len == 0) return errorJson(a, "Empty find.")
+
+    // Check revision & single occurrence (including overlapping matches!)
+    const checkOk = match activeDoc(st) {
+      .Some(d) => text.eq(d.revision.asStr(), rev),
+      .None => false,
+    }
+    if (!checkOk) return errorJson(a, "Stale revision. Read the active document again.")
+
+    var matchStartByte: usize = 0
+    var matchCount: usize = 0
+    if let .Some(d) = activeDoc(st) {
+      const src = d.source.asStr()
+      var pos: usize = 0
+      while (pos + findStr.len <= src.len) {
+        if let .Some(at) = text.findStr(src, findStr, pos) {
+          matchStartByte = at
+          matchCount += 1
+          if (matchCount > 1) break
+          pos = at + 1 // +1 catches overlapping occurrences like "aa" in "aaa"
+        } else {
+          break
+        }
+      }
+    }
+    if (matchCount != 1) return errorJson(a, "Passage must match exactly once.")
+
+    var newLen16: u64 = 0
+    var docId: u64 = 0
+    if let .Some(d) = activeDocMut(st) {
+      const oldSrc = d.source.asStr()
+      const start16 = utf16Len(oldSrc[..matchStartByte])
+      const oldMatch16 = utf16Len(findStr)
+      const newText16 = utf16Len(repText)
+      var nextBuf = ByteBuf.new(a)
+      pushStr(&mut nextBuf, oldSrc[..matchStartByte])
+      pushStr(&mut nextBuf, repText)
+      pushStr(&mut nextBuf, oldSrc[matchStartByte + findStr.len..])
+      newLen16 = utf16Len(nextBuf.asStr())
+      d.source = nextBuf
+      d.dirty = true
+      // Selection preservation matching FullBleed
+      if (oldMatch16 > 0 && d.selStart >= start16 + oldMatch16) {
+        d.selStart = d.selStart - oldMatch16 + newText16
+      } else if (d.selStart + d.selLen > start16) {
+        d.selStart = start16
+        d.selLen = 0
+      }
+      docId = d.generation
+    }
+    bumpRevision(a, st)
+    *mutatedDoc = true
+    const newRev = match activeDoc(st) { .Some(d) => d.revision.asStr(), .None => "" }
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, "{\"id\":")
+    pushU64(&mut out, docId)
+    pushStr(&mut out, ",\"revision\":")
+    pushJsonEscaped(&mut out, newRev)
+    pushStr(&mut out, ",\"length\":")
+    pushU64(&mut out, newLen16)
+    pushByte(&mut out, '}')
+    return out
+  }
+
+  // 6. append
+  if (text.eq(op, "append")) {
+    const rev = match doc.getStr(root, "revision") { .Some(s) => s, .None => { return errorJson(a, "Missing revision.") } }
+    const addText = match doc.getStr(root, "text") { .Some(s) => s, .None => { return errorJson(a, "Missing text.") } }
+    const checkOk = match activeDoc(st) {
+      .Some(d) => text.eq(d.revision.asStr(), rev),
+      .None => false,
+    }
+    if (!checkOk) return errorJson(a, "Stale revision. Read the active document again.")
+
+    var newLen16: u64 = 0
+    var docId: u64 = 0
+    if let .Some(d) = activeDocMut(st) {
+      pushStr(&mut d.source, addText)
+      d.dirty = true
+      newLen16 = utf16Len(d.source.asStr())
+      docId = d.generation
+    }
+    bumpRevision(a, st)
+    *mutatedDoc = true
+    const newRev = match activeDoc(st) { .Some(d) => d.revision.asStr(), .None => "" }
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, "{\"id\":")
+    pushU64(&mut out, docId)
+    pushStr(&mut out, ",\"revision\":")
+    pushJsonEscaped(&mut out, newRev)
+    pushStr(&mut out, ",\"length\":")
+    pushU64(&mut out, newLen16)
+    pushByte(&mut out, '}')
+    return out
+  }
+
+  // 7. themes
+  if (text.eq(op, "themes")) {
+    var out = ByteBuf.new(a)
+    const activeIdx = activeThemeIndex(st)
+    const activeName = st.themes.asSlice()[activeIdx].name.asStr()
+    pushStr(&mut out, "{\"themes\":[")
+    const tsl = st.themes.asSlice()
+    for (var i: usize = 0; i < tsl.len; i++) {
+      if (i > 0) pushByte(&mut out, ',')
+      pushStr(&mut out, "{\"name\":")
+      pushJsonEscaped(&mut out, tsl[i].name.asStr())
+      pushStr(&mut out, ",\"dark\":")
+      pushStr(&mut out, tsl[i].dark ? "true" : "false")
+      pushStr(&mut out, ",\"installed\":")
+      pushStr(&mut out, tsl[i].installed ? "true" : "false")
+      pushByte(&mut out, '}')
+    }
+    pushStr(&mut out, "],\"appearance\":")
+    pushJsonEscaped(&mut out, st.prefs.appearance.asStr())
+    pushStr(&mut out, ",\"active\":")
+    pushJsonEscaped(&mut out, activeName)
+    pushStr(&mut out, ",\"light\":")
+    pushJsonEscaped(&mut out, st.prefs.lightTheme.asStr())
+    pushStr(&mut out, ",\"dark\":")
+    pushJsonEscaped(&mut out, st.prefs.darkTheme.asStr())
+    pushByte(&mut out, '}')
+    return out
+  }
+
+  // 8. theme_preview
+  if (text.eq(op, "theme_preview")) {
+    const baseName = match doc.getStr(root, "base") { .Some(s) => s, .None => { return errorJson(a, "Missing base.") } }
+    const idx = match findThemeIndex(st, baseName) { .Some(i) => i, .None => { return errorJson(a, "Unknown base theme.") } }
+    var candidate = cloneTheme(a, &st.themes.asSlice()[idx])
+    if let .Some(colorsId) = doc.get(root, "colors") {
+      if (!applyColorOverrides(&mut candidate, &doc, colorsId)) {
+        return errorJson(a, "Invalid colors.")
+      }
+    }
+    return themePreviewJson(a, &candidate)
+  }
+
+  // 9. theme_create
+  if (text.eq(op, "theme_create")) {
+    const newName = match doc.getStr(root, "name") { .Some(s) => trim(s), .None => { return errorJson(a, "Missing name.") } }
+    const baseName = match doc.getStr(root, "base") { .Some(s) => s, .None => { return errorJson(a, "Missing base.") } }
+    if (!isValidThemeName(newName)) return errorJson(a, "Invalid theme name.")
+    if let .Some(_) = findThemeIndex(st, newName) { return errorJson(a, "Theme name already exists.") }
+    const idx = match findThemeIndex(st, baseName) { .Some(i) => i, .None => { return errorJson(a, "Unknown base theme.") } }
+    var candidate = cloneTheme(a, &st.themes.asSlice()[idx])
+    candidate.name.clear()
+    pushStr(&mut candidate.name, newName)
+    candidate.installed = true
+    if let .Some(colorsId) = doc.get(root, "colors") {
+      if (!applyColorOverrides(&mut candidate, &doc, colorsId)) {
+        return errorJson(a, "Invalid colors.")
+      }
+    }
+    match saveCustomTheme(a, st.themesDir.asStr(), &candidate, env.monotonicNs()) {
+      .Ok(_) => {},
+      .Err(e) => { return errorJson(a, e) },
+    }
+    var reply = themePreviewJson(a, &candidate)
+    _ = st.themes.push(candidate)
+    *mutatedTheme = true
+    return reply
+  }
+
+  // 10. theme_use
+  if (text.eq(op, "theme_use")) {
+    const name = match doc.getStr(root, "name") { .Some(s) => trim(s), .None => { return errorJson(a, "Missing name.") } }
+    if (eqIgnoreAsciiCase(name, "System")) {
+      st.prefs.appearance.clear()
+      pushStr(&mut st.prefs.appearance, "System")
+      *mutatedTheme = true
+      return match ByteBuf.fromStr(a, "{\"appearance\":\"System\"}") {
+        .Ok(b) => b,
+        .Err(_) => ByteBuf.new(a),
+      }
+    }
+    const idx = match findThemeIndex(st, name) { .Some(i) => i, .None => { return errorJson(a, "Theme not found.") } }
+    if (!st.themes.asSlice()[idx].installed) {
+      st.themes.asMutSlice()[idx].installed = true
+      _ = saveCustomTheme(a, st.themesDir.asStr(), &st.themes.asSlice()[idx], env.monotonicNs())
+    }
+    const canonical = st.themes.asSlice()[idx].name.asStr()
+    st.prefs.appearance.clear()
+    pushStr(&mut st.prefs.appearance, canonical)
+    *mutatedTheme = true
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, "{\"appearance\":")
+    pushJsonEscaped(&mut out, canonical)
+    pushByte(&mut out, '}')
+    return out
+  }
+
+  // 11. theme_pair
+  if (text.eq(op, "theme_pair")) {
+    const lightName = match doc.getStr(root, "light") { .Some(s) => trim(s), .None => { return errorJson(a, "Missing light theme.") } }
+    const darkName = match doc.getStr(root, "dark") { .Some(s) => trim(s), .None => { return errorJson(a, "Missing dark theme.") } }
+    const li = match findThemeIndex(st, lightName) { .Some(i) => i, .None => { return errorJson(a, "Light theme not found.") } }
+    const di = match findThemeIndex(st, darkName) { .Some(i) => i, .None => { return errorJson(a, "Dark theme not found.") } }
+    if (st.themes.asSlice()[li].dark) return errorJson(a, "Light theme must be a light palette.")
+    if (!st.themes.asSlice()[di].dark) return errorJson(a, "Dark theme must be a dark palette.")
+    if (!st.themes.asSlice()[li].installed) {
+      st.themes.asMutSlice()[li].installed = true
+      _ = saveCustomTheme(a, st.themesDir.asStr(), &st.themes.asSlice()[li], env.monotonicNs())
+    }
+    if (!st.themes.asSlice()[di].installed) {
+      st.themes.asMutSlice()[di].installed = true
+      _ = saveCustomTheme(a, st.themesDir.asStr(), &st.themes.asSlice()[di], env.monotonicNs() + 1)
+    }
+    const cLight = st.themes.asSlice()[li].name.asStr()
+    const cDark = st.themes.asSlice()[di].name.asStr()
+    st.prefs.appearance.clear()
+      pushStr(&mut st.prefs.appearance, "System")
+    st.prefs.lightTheme.clear()
+      pushStr(&mut st.prefs.lightTheme, cLight)
+    st.prefs.darkTheme.clear()
+      pushStr(&mut st.prefs.darkTheme, cDark)
+    *mutatedTheme = true
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, "{\"appearance\":\"System\",\"light\":")
+    pushJsonEscaped(&mut out, cLight)
+    pushStr(&mut out, ",\"dark\":")
+    pushJsonEscaped(&mut out, cDark)
+    pushByte(&mut out, '}')
+    return out
+  }
+
+  return errorJson(a, "Unknown operation.")
+}

@@ -1,0 +1,161 @@
+// Literal & regex Find and Replace engine in UTF-16 coordinates (`find`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import std.text.regex
+import strutil { toLowerByte, pushStr, pushByte, pushU64, pushJsonEscaped, utf16Len, utf16ToByteOffset }
+
+pub struct FindMatch {
+  pub startByte: usize,
+  pub endByte: usize,
+  pub startUtf16: u64,
+  pub lengthUtf16: u64,
+}
+
+const MAX_FIND_MATCHES: usize = 100000
+
+fn matchesAt(haystack: str, pos: usize, needle: str, exact: bool) -> bool {
+  if (pos + needle.len > haystack.len) return false
+  for (var j: usize = 0; j < needle.len; j++) {
+    const a = haystack[pos + j]
+    const b = needle[j]
+    if (exact) {
+      if (a != b) return false
+    } else {
+      if (toLowerByte(a) != toLowerByte(b)) return false
+    }
+  }
+  return true
+}
+
+/// Find all matches of `query` in `src` (literal or regex via `std.text.regex`).
+pub fn findAll(a: AllocRef, src: str, query: str, exact: bool, useRegex: bool, errOut: &mut ByteBuf) -> Vec<FindMatch> {
+  var matches = Vec<FindMatch>.new(a)
+  if (query.len == 0 || src.len == 0) return matches
+
+  var byteCursor: usize = 0
+  var utf16Cursor: u64 = 0
+
+  if (useRegex) {
+    var patBuf = ByteBuf.new(a)
+    if (!exact) pushStr(&mut patBuf, "(?i)")
+    pushStr(&mut patBuf, query)
+    match regex.compile(a, patBuf.asStr()) {
+      .Ok(pat) => {
+        var pos: usize = 0
+        while (pos <= src.len && matches.len() < MAX_FIND_MATCHES) {
+          match pat.find(a, src[pos..]) {
+            .Ok(optM) => {
+              match optM {
+                .Some(m) => {
+                  const absStart = pos + m.start
+                  const absEnd = pos + m.end
+                  if (absStart > byteCursor) {
+                    utf16Cursor += utf16Len(src[byteCursor..absStart])
+                    byteCursor = absStart
+                  }
+                  const s16 = utf16Cursor
+                  const l16 = utf16Len(src[absStart..absEnd])
+                  utf16Cursor += l16
+                  byteCursor = absEnd
+                  _ = matches.push(FindMatch { .startByte = absStart, .endByte = absEnd, .startUtf16 = s16, .lengthUtf16 = l16 })
+                  pos = (absEnd > absStart) ? absEnd : (absEnd + 1)
+                },
+                .None => { break },
+              }
+            },
+            .Err(_) => {
+              pushStr(errOut, "Invalid regex")
+              break
+            },
+          }
+        }
+      },
+      .Err(_) => {
+        pushStr(errOut, "Invalid regex")
+      },
+    }
+    return matches
+  }
+
+  // Literal search
+  var pos: usize = 0
+  while (pos + query.len <= src.len && matches.len() < MAX_FIND_MATCHES) {
+    if (matchesAt(src, pos, query, exact)) {
+      if (pos > byteCursor) {
+        utf16Cursor += utf16Len(src[byteCursor..pos])
+        byteCursor = pos
+      }
+      const s16 = utf16Cursor
+      const l16 = utf16Len(src[pos..pos + query.len])
+      utf16Cursor += l16
+      byteCursor = pos + query.len
+      _ = matches.push(FindMatch { .startByte = pos, .endByte = pos + query.len, .startUtf16 = s16, .lengthUtf16 = l16 })
+      pos += query.len
+    } else {
+      pos += 1
+    }
+  }
+  return matches
+}
+
+pub fn findMatchesJson(a: AllocRef, src: str, query: str, exact: bool, useRegex: bool) -> ByteBuf {
+  var err = ByteBuf.new(a)
+  var matches = findAll(a, src, query, exact, useRegex, &mut err)
+  var out = ByteBuf.new(a)
+  pushStr(&mut out, "{\"error\":")
+  pushJsonEscaped(&mut out, err.asStr())
+  pushStr(&mut out, ",\"count\":")
+  pushU64(&mut out, @cast<u64>(matches.len()))
+  pushStr(&mut out, ",\"matches\":[")
+  const sl = matches.asSlice()
+  const cap = (sl.len > 2000) ? 2000usize : sl.len
+  for (var i: usize = 0; i < cap; i++) {
+    if (i > 0) pushByte(&mut out, ',')
+    pushByte(&mut out, '[')
+    pushU64(&mut out, sl[i].startUtf16)
+    pushByte(&mut out, ',')
+    pushU64(&mut out, sl[i].lengthUtf16)
+    pushByte(&mut out, ']')
+  }
+  pushStr(&mut out, "]}")
+  return out
+}
+
+/// Replace all matches in `src` with `replacement` (supports `$0` full match in regex mode).
+pub fn replaceAllText(a: AllocRef, src: str, query: str, replacement: str, exact: bool, useRegex: bool) -> ByteBuf {
+  var err = ByteBuf.new(a)
+  var matches = findAll(a, src, query, exact, useRegex, &mut err)
+  var out = ByteBuf.new(a)
+  if (err.len() > 0 || matches.len() == 0) {
+    pushStr(&mut out, src)
+    return out
+  }
+  const sl = matches.asSlice()
+  var last: usize = 0
+  for (var i: usize = 0; i < sl.len; i++) {
+    if (sl[i].startByte > last) pushStr(&mut out, src[last..sl[i].startByte])
+    if (useRegex) {
+      const matched = src[sl[i].startByte..sl[i].endByte]
+      var k: usize = 0
+      while (k < replacement.len) {
+        if (replacement[k] == '\\' && k + 1 < replacement.len) {
+          pushByte(&mut out, replacement[k + 1])
+          k += 2
+        } else if (replacement[k] == '$' && k + 1 < replacement.len && replacement[k + 1] == '0') {
+          pushStr(&mut out, matched)
+          k += 2
+        } else {
+          pushByte(&mut out, replacement[k])
+          k += 1
+        }
+      }
+    } else {
+      pushStr(&mut out, replacement)
+    }
+    last = sl[i].endByte
+  }
+  if (last < src.len) pushStr(&mut out, src[last..])
+  return out
+}

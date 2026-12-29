@@ -1,0 +1,11 @@
+.build/
+.silk-cache/
+FullSilk.app/
+SilkBleed.app/
+FullBleed.app/
+bin/
+.DS_Store
+*.o
+*.log
+__pycache__/
+*.pyc

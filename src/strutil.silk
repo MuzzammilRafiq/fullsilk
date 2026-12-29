@@ -1,0 +1,402 @@
+// Core string, UTF-8/UTF-16, escaping, and JSON/XML helpers for FullBleed (`strutil`).
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.collections.bytes { ByteBuf }
+import std.text
+import std.text.utf8
+
+const _sysAlloc: SystemAllocator = { ._reserved = 0 }
+
+pub fn sysAlloc() -> AllocRef {
+  return unsafe {
+    var raw = @cast<*SystemAllocator>(&_sysAlloc)
+    AllocRef.from(&mut *raw)
+  }
+}
+
+pub fn pushStr(buf: &mut ByteBuf, s: str) {
+  _ = buf.pushStr(s)
+}
+
+pub fn pushByte(buf: &mut ByteBuf, b: u8) {
+  _ = buf.push(b)
+}
+
+pub fn pushU64(buf: &mut ByteBuf, v: u64) {
+  _ = buf.pushU64(v)
+}
+
+pub fn pushI64(buf: &mut ByteBuf, v: i64) {
+  _ = buf.pushI64(v)
+}
+
+pub fn pushF64Fixed(buf: &mut ByteBuf, v: f64, decimals: usize) {
+  var val = v
+  if (val < 0.0) {
+    pushByte(buf, '-')
+    val = -val
+  }
+  var scale: f64 = 1.0
+  var d: usize = 0
+  while (d < decimals) {
+    scale = scale * 10.0
+    d += 1
+  }
+  var scaled = @cast<u64>(val * scale + 0.5)
+  var divisor = @cast<u64>(scale)
+  var intPart = scaled / divisor
+  var fracPart = scaled % divisor
+  pushU64(buf, intPart)
+  if (decimals > 0) {
+    pushByte(buf, '.')
+    var div = divisor / 10
+    while (div > 0) {
+      var digit = (fracPart / div) % 10
+      pushByte(buf, @cast<u8>('0' + digit))
+      div = div / 10
+    }
+  }
+}
+
+pub fn isAsciiSpace(c: u8) -> bool {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+pub fn isAsciiDigit(c: u8) -> bool {
+  return c >= '0' && c <= '9'
+}
+
+pub fn isAsciiHex(c: u8) -> bool {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+pub fn hexVal(c: u8) -> u8 {
+  if (c >= '0' && c <= '9') return c - '0'
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10
+  return 0
+}
+
+pub fn isAsciiAlpha(c: u8) -> bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn isAsciiAlnum(c: u8) -> bool {
+  return isAsciiAlpha(c) || isAsciiDigit(c)
+}
+
+pub fn toLowerByte(c: u8) -> u8 {
+  if (c >= 'A' && c <= 'Z') return @cast<u8>(c + 32)
+  return c
+}
+
+pub fn toUpperByte(c: u8) -> u8 {
+  if (c >= 'a' && c <= 'z') return @cast<u8>(c - 32)
+  return c
+}
+
+pub fn toLowerOwned(a: AllocRef, s: str) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  _ = out.reserve(s.len)
+  for (var i: usize = 0; i < s.len; i++) {
+    pushByte(&mut out, toLowerByte(s[i]))
+  }
+  return out
+}
+
+pub fn eqIgnoreAsciiCase(a: str, b: str) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) {
+    if (toLowerByte(a[i]) != toLowerByte(b[i])) return false
+  }
+  return true
+}
+
+pub fn containsIgnoreAsciiCase(haystack: str, needle: str) -> bool {
+  if (needle.len == 0) return true
+  if (haystack.len < needle.len) return false
+  const limit = haystack.len - needle.len
+  for (var i: usize = 0; i <= limit; i++) {
+    var ok = true
+    for (var j: usize = 0; j < needle.len; j++) {
+      if (toLowerByte(haystack[i + j]) != toLowerByte(needle[j])) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return true
+  }
+  return false
+}
+
+pub fn trim(s: str) -> str {
+  var start: usize = 0
+  var end = s.len
+  while (start < end && isAsciiSpace(s[start])) start += 1
+  while (end > start && isAsciiSpace(s[end - 1])) end -= 1
+  return s[start..end]
+}
+
+pub fn trimLeftSpaces(s: str) -> str {
+  var start: usize = 0
+  while (start < s.len && (s[start] == ' ' || s[start] == '\t')) start += 1
+  return s[start..]
+}
+
+pub fn trimRightNewline(s: str) -> str {
+  var end = s.len
+  while (end > 0 && (s[end - 1] == '\n' || s[end - 1] == '\r')) end -= 1
+  return s[..end]
+}
+
+pub fn parseU64(s: str) -> Option<u64> {
+  if (s.len == 0) return .None
+  var acc: u64 = 0
+  for (var i: usize = 0; i < s.len; i++) {
+    const c = s[i]
+    if (!isAsciiDigit(c)) return .None
+    const d = @cast<u64>(c - '0')
+    if (acc > (18446744073709551615u64 - d) / 10u64) return .None
+    acc = acc * 10u64 + d
+  }
+  return .Some(acc)
+}
+
+pub fn parseF64(s: str) -> Option<f64> {
+  const t = trim(s)
+  if (t.len == 0) return .None
+  var i: usize = 0
+  var neg = false
+  if (t[0] == '-') {
+    neg = true
+    i = 1
+  } else if (t[0] == '+') {
+    i = 1
+  }
+  if (i >= t.len) return .None
+  var intVal: f64 = 0.0
+  var hasDigits = false
+  while (i < t.len && isAsciiDigit(t[i])) {
+    hasDigits = true
+    intVal = intVal * 10.0 + @cast<f64>(t[i] - '0')
+    i += 1
+  }
+  var fracVal: f64 = 0.0
+  var fracScale: f64 = 1.0
+  if (i < t.len && t[i] == '.') {
+    i += 1
+    while (i < t.len && isAsciiDigit(t[i])) {
+      hasDigits = true
+      fracVal = fracVal * 10.0 + @cast<f64>(t[i] - '0')
+      fracScale = fracScale * 10.0
+      i += 1
+    }
+  }
+  if (!hasDigits) return .None
+  var res = intVal + fracVal / fracScale
+  if (neg) res = -res
+  return .Some(res)
+}
+
+/// Count UTF-16 code units in a UTF-8 string (scalars > 0xFFFF count as 2).
+pub fn utf16Len(s: str) -> u64 {
+  var units: u64 = 0
+  var i: usize = 0
+  while (i < s.len) {
+    const b = s[i]
+    if (b < 0x80) {
+      units += 1
+      i += 1
+    } else if ((b & 0xE0) == 0xC0 && i + 1 < s.len) {
+      units += 1
+      i += 2
+    } else if ((b & 0xF0) == 0xE0 && i + 2 < s.len) {
+      units += 1
+      i += 3
+    } else if ((b & 0xF8) == 0xF0 && i + 3 < s.len) {
+      units += 2
+      i += 4
+    } else {
+      units += 1
+      i += 1
+    }
+  }
+  return units
+}
+
+/// Convert UTF-16 code-unit offset to UTF-8 byte offset (clamped to s.len).
+pub fn utf16ToByteOffset(s: str, targetUnits: u64) -> usize {
+  var units: u64 = 0
+  var i: usize = 0
+  while (i < s.len && units < targetUnits) {
+    const b = s[i]
+    if (b < 0x80) {
+      units += 1
+      i += 1
+    } else if ((b & 0xE0) == 0xC0 && i + 1 < s.len) {
+      units += 1
+      i += 2
+    } else if ((b & 0xF0) == 0xE0 && i + 2 < s.len) {
+      units += 1
+      i += 3
+    } else if ((b & 0xF8) == 0xF0 && i + 3 < s.len) {
+      if (units + 2 > targetUnits) break
+      units += 2
+      i += 4
+    } else {
+      units += 1
+      i += 1
+    }
+  }
+  return i
+}
+
+/// Approximate terminal/table display width of a UTF-8 string.
+pub fn displayWidth(s: str) -> usize {
+  var w: usize = 0
+  var i: usize = 0
+  while (i < s.len) {
+    const b = s[i]
+    if (b < 0x80) {
+      if (b >= 0x20 && b != 0x7F) w += 1
+      i += 1
+    } else if ((b & 0xE0) == 0xC0 && i + 1 < s.len) {
+      w += 1
+      i += 2
+    } else if ((b & 0xF0) == 0xE0 && i + 2 < s.len) {
+      const cp = (@cast<u32>(b & 0x0F) << 12) | (@cast<u32>(s[i + 1] & 0x3F) << 6) | @cast<u32>(s[i + 2] & 0x3F)
+      // CJK unified ideographs & fullwidth forms
+      if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) || (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE10 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60)) {
+        w += 2
+      } else {
+        w += 1
+      }
+      i += 3
+    } else if ((b & 0xF8) == 0xF0 && i + 3 < s.len) {
+      w += 2
+      i += 4
+    } else {
+      i += 1
+    }
+  }
+  return w
+}
+
+pub fn pushXmlEscaped(buf: &mut ByteBuf, s: str) {
+  for (var i: usize = 0; i < s.len; i++) {
+    const c = s[i]
+    if (c == '&') pushStr(buf, "&amp;")
+    else if (c == '<') pushStr(buf, "&lt;")
+    else if (c == '>') pushStr(buf, "&gt;")
+    else if (c == '"') pushStr(buf, "&quot;")
+    else if (c == '\'') pushStr(buf, "&#39;")
+    else pushByte(buf, c)
+  }
+}
+
+pub fn pushJsonEscaped(buf: &mut ByteBuf, s: str) {
+  pushByte(buf, '"')
+  const hex: str = "0123456789abcdef"
+  for (var i: usize = 0; i < s.len; i++) {
+    const c = s[i]
+    if (c == '"') pushStr(buf, "\\\"")
+    else if (c == '\\') pushStr(buf, "\\\\")
+    else if (c == 0x08) pushStr(buf, "\\b")
+    else if (c == 0x0C) pushStr(buf, "\\f")
+    else if (c == '\n') pushStr(buf, "\\n")
+    else if (c == '\r') pushStr(buf, "\\r")
+    else if (c == '\t') pushStr(buf, "\\t")
+    else if (c < 0x20) {
+      pushStr(buf, "\\u00")
+      pushByte(buf, hex[@cast<usize>((c >> 4) & 0x0F)])
+      pushByte(buf, hex[@cast<usize>(c & 0x0F)])
+    } else {
+      pushByte(buf, c)
+    }
+  }
+  pushByte(buf, '"')
+}
+
+/// Normalize CRLF/CR line endings to LF; returns true if any CRLF was present.
+pub fn normalizeLineEndings(a: AllocRef, src: str, hadCrlf: &mut bool) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  _ = out.reserve(src.len)
+  *hadCrlf = false
+  var i: usize = 0
+  while (i < src.len) {
+    if (src[i] == '\r') {
+      if (i + 1 < src.len && src[i + 1] == '\n') {
+        *hadCrlf = true
+        pushByte(&mut out, '\n')
+        i += 2
+      } else {
+        pushByte(&mut out, '\n')
+        i += 1
+      }
+    } else {
+      pushByte(&mut out, src[i])
+      i += 1
+    }
+  }
+  return out
+}
+
+pub fn restoreCrlf(a: AllocRef, src: str) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  _ = out.reserve(src.len + 64)
+  for (var i: usize = 0; i < src.len; i++) {
+    if (src[i] == '\n') {
+      pushStr(&mut out, "\r\n")
+    } else {
+      pushByte(&mut out, src[i])
+    }
+  }
+  return out
+}
+
+/// Return a heap-allocated NUL-terminated C string from a ByteBuf for C/Obj-C FFI.
+/// Caller frees with `fb_silk_free`.
+pub fn toHeapCString(s: str) -> *u8 {
+  const a = sysAlloc()
+  match a.alloc({ .size = s.len + 1, .align = 1 }) {
+    .Ok(raw) => {
+      const ptr = @cast<*u8>(raw)
+      unsafe {
+        if (s.len > 0) {
+          _ = @memcpy(raw, @cast<*const void>(s.ptr), s.len)
+        }
+        *(ptr + s.len) = 0
+      }
+      return ptr
+    },
+    .Err(_) => { return nullptr },
+  }
+}
+
+pub fn freeHeapCString(ptr: *u8) {
+  if (ptr == nullptr) return
+  var len: usize = 0
+  unsafe {
+    while (*(ptr + len) != 0) len += 1
+    const a = sysAlloc()
+    a.free(@cast<*void>(ptr), { .size = len + 1, .align = 1 })
+  }
+}
+
+pub fn cstrToStr(ptr: *const u8) -> str<'static> {
+  if (ptr == nullptr) return ""
+  var len: usize = 0
+  unsafe {
+    while (*(ptr + len) != 0) len += 1
+    var sl: str<'static> = { .ptr = ptr, .len = len }
+    return sl
+  }
+}
+
+pub fn isMarkdownExt(path: str) -> bool {
+  if let .Some(dot) = text.rfindByte(path, '.') {
+    const ext = path[dot + 1..]
+    return eqIgnoreAsciiCase(ext, "md") || eqIgnoreAsciiCase(ext, "markdown") || eqIgnoreAsciiCase(ext, "mdown") || eqIgnoreAsciiCase(ext, "mkd")
+  }
+  return false
+}

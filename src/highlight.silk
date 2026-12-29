@@ -1,0 +1,493 @@
+// Multi-language syntax highlighter & searchable language catalog (`highlight`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import strutil {
+  isAsciiAlpha, isAsciiDigit, isAsciiAlnum, isAsciiHex, isAsciiSpace,
+  toLowerByte, eqIgnoreAsciiCase, containsIgnoreAsciiCase, pushStr, pushByte,
+  pushU64, pushJsonEscaped, utf16Len, sysAlloc
+}
+
+pub struct HighlightSpan {
+  pub startByte: usize,
+  pub endByte: usize,
+  pub tone: str, // "violet" | "blue" | "gold" | "muted" | "green" | "accent"
+}
+
+pub struct LangProfile {
+  pub id: str,
+  pub title: str,
+  pub aliases: str,       // pipe-delimited lowercase aliases
+  pub keywords: str,      // space-delimited
+  pub types: str,         // space-delimited
+  pub lineComment: str,   // "//", "#", "--", ";", "%"
+  pub blockOpen: str,     // "/*" or ""
+  pub blockClose: str,    // "*/" or ""
+  pub hasSingleStr: bool,
+  pub hasBacktick: bool,
+  pub isDiff: bool,
+  pub isYaml: bool,
+  pub isJson: bool,
+  pub isMarkup: bool,
+}
+
+fn wordInList(list: str, word: str) -> bool {
+  if (list.len == 0 || word.len == 0) return false
+  var i: usize = 0
+  while (i < list.len) {
+    while (i < list.len && list[i] == ' ') i += 1
+    const start = i
+    while (i < list.len && list[i] != ' ') i += 1
+    if (i - start == word.len && text.eq(list[start..i], word)) return true
+  }
+  return false
+}
+
+fn aliasMatches(aliases: str, tag: str) -> bool {
+  var i: usize = 0
+  while (i < aliases.len) {
+    const start = i
+    while (i < aliases.len && aliases[i] != '|') i += 1
+    if (eqIgnoreAsciiCase(aliases[start..i], tag)) return true
+    if (i < aliases.len) i += 1
+  }
+  return false
+}
+
+pub fn lookupProfile(tag: str) -> LangProfile {
+  if (aliasMatches("silk|slk", tag)) {
+    return LangProfile {
+      .id = "silk", .title = "Silk", .aliases = "silk|slk",
+      .keywords = "fn pub var const struct owned enum impl interface import module as return if else while for break continue match try unsafe export extern static test effect ambient inline move in true false nullptr self Self",
+      .types = "i8 i16 i32 i64 u8 u16 u32 u64 isize usize f32 f64 bool str void never Option Result Vec ByteBuf HashMap HashSet AllocRef",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("rust|rs", tag)) {
+    return LangProfile {
+      .id = "rust", .title = "Rust", .aliases = "rust|rs",
+      .keywords = "fn pub let mut const static struct enum trait impl type mod use crate super self Self where for while loop if else match return break continue async await move ref unsafe extern as in dyn true false",
+      .types = "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec Option Result Box Arc Rc",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = false, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("c|h|cpp|c++|cc|cxx|hpp|objc|objective-c|m|mm|metal|hlsl|glsl|wgsl", tag)) {
+    return LangProfile {
+      .id = "c", .title = "C / C++", .aliases = "c|h|cpp|c++|cc|cxx|hpp|objc|objective-c|m|mm|metal|hlsl|glsl|wgsl",
+      .keywords = "if else for while do switch case default break continue return struct union enum typedef const static extern inline volatile register sizeof alignof auto class namespace template typename public private protected virtual override final new delete try catch throw using constexpr noexcept nullptr true false NULL #include #define #ifdef #ifndef #endif #pragma #import @interface @implementation @end @property @synthesize @autoreleasepool",
+      .types = "void char short int long float double signed unsigned bool size_t ssize_t ptrdiff_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t id BOOL NSString NSArray NSDictionary NSWindow NSView NSTextView",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("swift", tag)) {
+    return LangProfile {
+      .id = "swift", .title = "Swift", .aliases = "swift",
+      .keywords = "func var let struct class enum protocol extension import return if else guard switch case default for while repeat break continue in where as is try catch throw throws async await actor pub public private fileprivate internal open static mutating override init deinit self Self true false nil",
+      .types = "Int Int8 Int16 Int32 Int64 UInt Double Float Bool String Character Array Dictionary Set Optional Void Any AnyObject",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = false, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("go|golang", tag)) {
+    return LangProfile {
+      .id = "go", .title = "Go", .aliases = "go|golang",
+      .keywords = "package import func var const type struct interface map chan go defer return if else switch case default select for range break continue goto fallthrough true false nil iota",
+      .types = "int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 complex64 complex128 bool byte rune string error any",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = true, .hasBacktick = true, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("zig", tag)) {
+    return LangProfile {
+      .id = "zig", .title = "Zig", .aliases = "zig",
+      .keywords = "pub fn const var struct enum union error comptime inline extern export test return if else switch while for break continue try catch orelse defer errdefer and or unreachable undefined null true false",
+      .types = "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f16 f32 f64 bool void anyerror noreturn type",
+      .lineComment = "//", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("javascript|js|jsx|mjs|cjs|typescript|ts|tsx|mts|cts", tag)) {
+    return LangProfile {
+      .id = "typescript", .title = "TypeScript / JavaScript", .aliases = "javascript|js|jsx|mjs|cjs|typescript|ts|tsx|mts|cts",
+      .keywords = "function const let var class extends implements interface type enum namespace import export from default as return if else switch case break continue for while do of in new delete typeof instanceof void async await yield try catch finally throw this super static readonly public private protected abstract declare true false null undefined",
+      .types = "string number boolean object symbol bigint any unknown never void Array Map Set Promise Record Partial Required Readonly",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = true, .hasBacktick = true, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("python|py|pyi", tag)) {
+    return LangProfile {
+      .id = "python", .title = "Python", .aliases = "python|py|pyi",
+      .keywords = "def class return if elif else for while break continue pass import from as with try except finally raise yield lambda async await global nonlocal del assert and or not in is match case True False None self",
+      .types = "int float str bytes bool list dict set tuple object type Any Optional Union List Dict Tuple Callable",
+      .lineComment = "#", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("ruby|rb|rake", tag)) {
+    return LangProfile {
+      .id = "ruby", .title = "Ruby", .aliases = "ruby|rb|rake",
+      .keywords = "def end class module if elsif else unless case when while until for do break next redo retry return yield begin rescue ensure raise require require_relative include extend attr_reader attr_writer attr_accessor self super true false nil and or not",
+      .types = "String Integer Float Array Hash Symbol Struct Object Class Module Proc",
+      .lineComment = "#", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = true, .hasBacktick = true, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("php", tag)) {
+    return LangProfile {
+      .id = "php", .title = "PHP", .aliases = "php",
+      .keywords = "function class interface trait enum extends implements namespace use public private protected static final abstract const readonly return if elseif else switch case default match for foreach while do break continue try catch finally throw new echo print array fn true false null",
+      .types = "int float string bool array object callable iterable mixed void never self static",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("java|kotlin|kt|kts|scala|cs|csharp|c#|dart", tag)) {
+    return LangProfile {
+      .id = "java", .title = "Java / Kotlin / C#", .aliases = "java|kotlin|kt|kts|scala|cs|csharp|c#|dart",
+      .keywords = "package import class interface enum record struct object trait fun fn def val var final static public private protected internal abstract sealed override open virtual async await return if else when switch case default for while do break continue try catch finally throw throws new this super extends implements in is as true false null",
+      .types = "void int long short byte char float double boolean String Int Long Double Float Boolean List Map Set Array Object Unit Any",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("sh|bash|zsh|shell|fish|dockerfile|makefile|make|mk", tag)) {
+    return LangProfile {
+      .id = "shell", .title = "Shell", .aliases = "sh|bash|zsh|shell|fish|dockerfile|makefile|make|mk",
+      .keywords = "if then else elif fi for while until do done case esac in function local export readonly declare unset return exit break continue shift trap set source eval exec echo printf cd ls grep sed awk curl git FROM RUN CMD COPY ADD ENV WORKDIR EXPOSE ENTRYPOINT",
+      .types = "true false",
+      .lineComment = "#", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = true, .hasBacktick = true, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("sql|postgres|postgresql|mysql|sqlite|plsql", tag)) {
+    return LangProfile {
+      .id = "sql", .title = "SQL", .aliases = "sql|postgres|postgresql|mysql|sqlite|plsql",
+      .keywords = "SELECT FROM WHERE JOIN LEFT RIGHT INNER OUTER FULL ON GROUP BY ORDER ASC DESC HAVING LIMIT OFFSET INSERT INTO VALUES UPDATE SET DELETE CREATE ALTER DROP TABLE INDEX VIEW TRIGGER PRIMARY KEY FOREIGN REFERENCES NOT NULL UNIQUE DEFAULT CHECK AS AND OR IN IS LIKE BETWEEN EXISTS UNION ALL DISTINCT CASE WHEN THEN ELSE END BEGIN COMMIT ROLLBACK WITH RECURSIVE select from where join on group by order limit insert into values update set delete create table",
+      .types = "INT INTEGER BIGINT SMALLINT TEXT VARCHAR CHAR BOOLEAN BOOL FLOAT DOUBLE REAL NUMERIC DECIMAL DATE TIMESTAMP JSON JSONB UUID BYTEA",
+      .lineComment = "--", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = true, .hasBacktick = true, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("lua|haskell|hs|elm", tag)) {
+    return LangProfile {
+      .id = "lua", .title = "Lua / Haskell", .aliases = "lua|haskell|hs|elm",
+      .keywords = "local function end if then elseif else for while repeat until do in return break and or not nil true false module import where data type newtype class instance deriving let case of",
+      .types = "Int Integer Float Double Bool Char String Maybe Either IO",
+      .lineComment = "--", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("elixir|ex|exs|perl|pl|r|nix|toml|ini|conf", tag)) {
+    return LangProfile {
+      .id = "toml", .title = "TOML / Script", .aliases = "elixir|ex|exs|perl|pl|r|nix|toml|ini|conf",
+      .keywords = "def defp defmodule do end fn if unless else case cond with for in import alias use require let inherit rec true false nil null",
+      .types = "String List Map Tuple Atom",
+      .lineComment = "#", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("json|jsonc|json5", tag)) {
+    return LangProfile {
+      .id = "json", .title = "JSON", .aliases = "json|jsonc|json5",
+      .keywords = "true false null", .types = "",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = false, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = true, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("yaml|yml", tag)) {
+    return LangProfile {
+      .id = "yaml", .title = "YAML", .aliases = "yaml|yml",
+      .keywords = "true false null yes no on off", .types = "",
+      .lineComment = "#", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = true, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("html|htm|xml|svg|plist|vue|svelte|css|scss|less", tag)) {
+    return LangProfile {
+      .id = "html", .title = "HTML / CSS / XML", .aliases = "html|htm|xml|svg|plist|vue|svelte|css|scss|less",
+      .keywords = "import media keyframes supports from to important none auto block flex grid inline inherit",
+      .types = "px em rem vh vw deg rgb rgba hsl",
+      .lineComment = "//", .blockOpen = "/*", .blockClose = "*/",
+      .hasSingleStr = true, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = true,
+    }
+  }
+  if (aliasMatches("diff|patch|git-diff", tag)) {
+    return LangProfile {
+      .id = "diff", .title = "Diff", .aliases = "diff|patch|git-diff",
+      .keywords = "", .types = "",
+      .lineComment = "", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = false, .hasBacktick = false, .isDiff = true, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("mermaid|mmd", tag)) {
+    return LangProfile {
+      .id = "mermaid", .title = "Mermaid", .aliases = "mermaid|mmd",
+      .keywords = "flowchart graph sequenceDiagram classDiagram stateDiagram stateDiagram-v2 erDiagram gantt pie gitGraph journey timeline kanban mindmap quadrantChart xychart-beta sankey-beta treemap-beta radar-beta packet-beta architecture-beta block-beta requirementDiagram zenuml C4Context C4Container C4Component subgraph end participant actor section title branch checkout merge commit LR RL TD TB BT",
+      .types = "",
+      .lineComment = "%%", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = false, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("latex|tex", tag)) {
+    return LangProfile {
+      .id = "latex", .title = "LaTeX", .aliases = "latex|tex",
+      .keywords = "begin end documentclass usepackage section subsection frac sqrt sum int lim left right text mathbf mathbb color",
+      .types = "",
+      .lineComment = "%", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = false, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  if (aliasMatches("lisp|scheme|scm|clojure|clj|elisp", tag)) {
+    return LangProfile {
+      .id = "scheme", .title = "Lisp / Scheme", .aliases = "lisp|scheme|scm|clojure|clj|elisp",
+      .keywords = "define defun defn fn lambda let let* if cond when unless case begin do quote set! car cdr cons list map filter reduce",
+      .types = "",
+      .lineComment = ";", .blockOpen = "", .blockClose = "",
+      .hasSingleStr = false, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+    }
+  }
+  return LangProfile {
+    .id = "text", .title = "Plain Text", .aliases = "text|txt|plain",
+    .keywords = "", .types = "",
+    .lineComment = "", .blockOpen = "", .blockClose = "",
+    .hasSingleStr = false, .hasBacktick = false, .isDiff = false, .isYaml = false, .isJson = false, .isMarkup = false,
+  }
+}
+
+/// Produce syntax highlight spans (UTF-8 byte ranges) for `code` in `lang`.
+pub fn highlightCode(a: AllocRef, lang: str, code: str) -> Vec<HighlightSpan> {
+  var spans = Vec<HighlightSpan>.new(a)
+  if (code.len == 0 || code.len > 250000) return spans
+  const prof = lookupProfile(lang)
+  if (text.eq(prof.id, "text")) return spans
+
+  // Special mode: Diff
+  if (prof.isDiff) {
+    var pos: usize = 0
+    while (pos < code.len) {
+      const nl = match text.findByte(code, '\n', pos) { .Some(at) => at, .None => code.len }
+      const line = code[pos..nl]
+      if (line.len > 0) {
+        if (text.startsWith(line, "@@")) {
+          _ = spans.push(HighlightSpan { .startByte = pos, .endByte = nl, .tone = "blue" })
+        } else if (text.startsWith(line, "+++") || text.startsWith(line, "---") || text.startsWith(line, "diff ") || text.startsWith(line, "index ")) {
+          _ = spans.push(HighlightSpan { .startByte = pos, .endByte = nl, .tone = "muted" })
+        } else if (line[0] == '+') {
+          _ = spans.push(HighlightSpan { .startByte = pos, .endByte = nl, .tone = "green" })
+        } else if (line[0] == '-') {
+          _ = spans.push(HighlightSpan { .startByte = pos, .endByte = nl, .tone = "accent" })
+        }
+      }
+      if (nl >= code.len) break
+      pos = nl + 1
+    }
+    return spans
+  }
+
+  // Special mode: YAML
+  if (prof.isYaml) {
+    var pos: usize = 0
+    while (pos < code.len) {
+      const nl = match text.findByte(code, '\n', pos) { .Some(at) => at, .None => code.len }
+      const line = code[pos..nl]
+      var k: usize = 0
+      while (k < line.len && (line[k] == ' ' || line[k] == '\t')) k += 1
+      if (k < line.len && line[k] == '#') {
+        _ = spans.push(HighlightSpan { .startByte = pos + k, .endByte = nl, .tone = "muted" })
+      } else if (k < line.len) {
+        if (line[k] == '-' && k + 1 < line.len && line[k + 1] == ' ') k += 2
+        if let .Some(colon) = text.findByte(line, ':', k) {
+          if (colon > k && (colon + 1 == line.len || line[colon + 1] == ' ')) {
+            _ = spans.push(HighlightSpan { .startByte = pos + k, .endByte = pos + colon, .tone = "blue" })
+            // Value portion
+            var v = colon + 1
+            while (v < line.len && line[v] == ' ') v += 1
+            if (v < line.len) {
+              if (line[v] == '#') {
+                _ = spans.push(HighlightSpan { .startByte = pos + v, .endByte = nl, .tone = "muted" })
+              } else if (line[v] == '"' || line[v] == '\'') {
+                _ = spans.push(HighlightSpan { .startByte = pos + v, .endByte = nl, .tone = "green" })
+              } else {
+                const valStr = line[v..line.len]
+                if (wordInList(prof.keywords, valStr)) {
+                  _ = spans.push(HighlightSpan { .startByte = pos + v, .endByte = nl, .tone = "violet" })
+                } else if (isAsciiDigit(line[v]) || (line[v] == '-' && v + 1 < line.len && isAsciiDigit(line[v + 1]))) {
+                  _ = spans.push(HighlightSpan { .startByte = pos + v, .endByte = nl, .tone = "gold" })
+                } else {
+                  _ = spans.push(HighlightSpan { .startByte = pos + v, .endByte = nl, .tone = "green" })
+                }
+              }
+            }
+          }
+        }
+      }
+      if (nl >= code.len) break
+      pos = nl + 1
+    }
+    return spans
+  }
+
+  // General lexical scanner
+  var i: usize = 0
+  while (i < code.len) {
+    // HTML/XML comment <!-- ... -->
+    if (prof.isMarkup && i + 4 <= code.len && text.startsWith(code[i..], "<!--")) {
+      const end = match text.findStr(code, "-->", i + 4) { .Some(at) => at + 3, .None => code.len }
+      _ = spans.push(HighlightSpan { .startByte = i, .endByte = end, .tone = "muted" })
+      i = end
+      continue
+    }
+    // Block comment
+    if (prof.blockOpen.len > 0 && i + prof.blockOpen.len <= code.len && text.startsWith(code[i..], prof.blockOpen)) {
+      const end = match text.findStr(code, prof.blockClose, i + prof.blockOpen.len) {
+        .Some(at) => at + prof.blockClose.len,
+        .None => code.len,
+      }
+      _ = spans.push(HighlightSpan { .startByte = i, .endByte = end, .tone = "muted" })
+      i = end
+      continue
+    }
+    // Line comment
+    if (prof.lineComment.len > 0 && i + prof.lineComment.len <= code.len && text.startsWith(code[i..], prof.lineComment)) {
+      const end = match text.findByte(code, '\n', i) { .Some(at) => at, .None => code.len }
+      _ = spans.push(HighlightSpan { .startByte = i, .endByte = end, .tone = "muted" })
+      i = end
+      continue
+    }
+    const c = code[i]
+    // Markup tag name
+    if (prof.isMarkup && c == '<' && i + 1 < code.len && (isAsciiAlpha(code[i + 1]) || code[i + 1] == '/')) {
+      var j = i + 1
+      if (j < code.len && code[j] == '/') j += 1
+      const nameStart = j
+      while (j < code.len && (isAsciiAlnum(code[j]) || code[j] == '-' || code[j] == ':')) j += 1
+      if (j > nameStart) {
+        _ = spans.push(HighlightSpan { .startByte = nameStart, .endByte = j, .tone = "violet" })
+      }
+      i = j
+      continue
+    }
+    // Strings: ", ', `
+    if (c == '"' || (c == '\'' && prof.hasSingleStr) || (c == '`' && prof.hasBacktick)) {
+      const quote = c
+      var j = i + 1
+      while (j < code.len) {
+        if (code[j] == '\\' && j + 1 < code.len) { j += 2
+          continue }
+        if (code[j] == quote) { j += 1
+          break }
+        if (quote != '`' && code[j] == '\n') break
+        j += 1
+      }
+      // In JSON, keys before ':' are blue, values are green
+      var tone: str = "green"
+      if (prof.isJson) {
+        var look = j
+        while (look < code.len && (code[look] == ' ' || code[look] == '\t')) look += 1
+        if (look < code.len && code[look] == ':') tone = "blue"
+      }
+      _ = spans.push(HighlightSpan { .startByte = i, .endByte = j, .tone = tone })
+      i = j
+      continue
+    }
+    // Numbers
+    if (isAsciiDigit(c) && (i == 0 || !isAsciiAlnum(code[i - 1]) && code[i - 1] != '_')) {
+      var j = i + 1
+      if (c == '0' && j < code.len && (code[j] == 'x' || code[j] == 'X' || code[j] == 'b' || code[j] == 'o')) {
+        j += 1
+        while (j < code.len && (isAsciiHex(code[j]) || code[j] == '_')) j += 1
+      } else {
+        while (j < code.len && (isAsciiDigit(code[j]) || code[j] == '_' || code[j] == '.' || code[j] == 'e' || code[j] == 'E')) j += 1
+      }
+      while (j < code.len && isAsciiAlnum(code[j])) j += 1
+      _ = spans.push(HighlightSpan { .startByte = i, .endByte = j, .tone = "gold" })
+      i = j
+      continue
+    }
+    // Preprocessor / decorator / LaTeX command
+    if ((c == '#' || c == '@' || c == '\\') && i + 1 < code.len && isAsciiAlpha(code[i + 1])) {
+      var j = i + 1
+      while (j < code.len && (isAsciiAlnum(code[j]) || code[j] == '_')) j += 1
+      const token = code[i..j]
+      if (c == '\\' || c == '@' || wordInList(prof.keywords, token)) {
+        _ = spans.push(HighlightSpan { .startByte = i, .endByte = j, .tone = "violet" })
+        i = j
+        continue
+      }
+    }
+    // Identifiers / keywords / types / function calls
+    if (isAsciiAlpha(c) || c == '_') {
+      var j = i + 1
+      while (j < code.len && (isAsciiAlnum(code[j]) || code[j] == '_' || code[j] == '-' && prof.id.len == 7 && text.eq(prof.id, "mermaid"))) j += 1
+      const word = code[i..j]
+      if (wordInList(prof.keywords, word)) {
+        _ = spans.push(HighlightSpan { .startByte = i, .endByte = j, .tone = "violet" })
+      } else if (wordInList(prof.types, word)) {
+        _ = spans.push(HighlightSpan { .startByte = i, .endByte = j, .tone = "gold" })
+      } else {
+        // Function call check: followed by '('
+        var look = j
+        while (look < code.len && code[look] == ' ') look += 1
+        if (look < code.len && code[look] == '(') {
+          _ = spans.push(HighlightSpan { .startByte = i, .endByte = j, .tone = "blue" })
+        } else if (word.len > 1 && word[0] >= 'A' && word[0] <= 'Z') {
+          _ = spans.push(HighlightSpan { .startByte = i, .endByte = j, .tone = "gold" })
+        }
+      }
+      i = j
+      continue
+    }
+    i += 1
+  }
+  return spans
+}
+
+/// Emit UTF-16 JSON highlight triples `[[start_utf16, len_utf16, "tone"], ...]` matching FullBleed's ABI.
+pub fn highlightJsonUtf16(a: AllocRef, lang: str, code: str) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  pushByte(&mut out, '[')
+  var spans = highlightCode(a, lang, code)
+  const sl = spans.asSlice()
+  var byteCursor: usize = 0
+  var utf16Cursor: u64 = 0
+  for (var i: usize = 0; i < sl.len; i++) {
+    const sp = sl[i]
+    if (sp.startByte > byteCursor) {
+      utf16Cursor += utf16Len(code[byteCursor..sp.startByte])
+      byteCursor = sp.startByte
+    }
+    const start16 = utf16Cursor
+    const len16 = utf16Len(code[sp.startByte..sp.endByte])
+    utf16Cursor += len16
+    byteCursor = sp.endByte
+    if (i > 0) pushByte(&mut out, ',')
+    pushByte(&mut out, '[')
+    pushU64(&mut out, start16)
+    pushByte(&mut out, ',')
+    pushU64(&mut out, len16)
+    pushByte(&mut out, ',')
+    pushJsonEscaped(&mut out, sp.tone)
+    pushByte(&mut out, ']')
+  }
+  pushByte(&mut out, ']')
+  return out
+}
+
+/// Return JSON catalog of languages for the Language Picker UI.
+pub fn languageCatalogJson(a: AllocRef) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  pushStr(&mut out, "[")
+  pushStr(&mut out, "[\"silk\",\"Silk\"],[\"rust\",\"Rust\"],[\"c\",\"C\"],[\"cpp\",\"C++\"],[\"objc\",\"Objective-C\"],")
+  pushStr(&mut out, "[\"swift\",\"Swift\"],[\"go\",\"Go\"],[\"zig\",\"Zig\"],[\"javascript\",\"JavaScript\"],[\"typescript\",\"TypeScript\"],[\"tsx\",\"TSX\"],[\"jsx\",\"JSX\"],")
+  pushStr(&mut out, "[\"python\",\"Python\"],[\"ruby\",\"Ruby\"],[\"php\",\"PHP\"],[\"java\",\"Java\"],[\"kotlin\",\"Kotlin\"],[\"csharp\",\"C#\"],[\"scala\",\"Scala\"],[\"dart\",\"Dart\"],")
+  pushStr(&mut out, "[\"sh\",\"Shell\"],[\"bash\",\"Bash\"],[\"zsh\",\"Zsh\"],[\"sql\",\"SQL\"],[\"lua\",\"Lua\"],[\"haskell\",\"Haskell\"],[\"elixir\",\"Elixir\"],[\"nix\",\"Nix\"],")
+  pushStr(&mut out, "[\"json\",\"JSON\"],[\"yaml\",\"YAML\"],[\"toml\",\"TOML\"],[\"html\",\"HTML\"],[\"css\",\"CSS\"],[\"xml\",\"XML\"],[\"svg\",\"SVG\"],")
+  pushStr(&mut out, "[\"markdown\",\"Markdown\"],[\"diff\",\"Diff\"],[\"mermaid\",\"Mermaid\"],[\"latex\",\"LaTeX\"],[\"scheme\",\"Scheme\"],[\"dockerfile\",\"Dockerfile\"],[\"makefile\",\"Makefile\"],[\"metal\",\"Metal\"],[\"glsl\",\"GLSL\"],[\"wgsl\",\"WGSL\"],[\"text\",\"Plain Text\"]")
+  pushStr(&mut out, "]")
+  return out
+}

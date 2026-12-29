@@ -1,0 +1,448 @@
+// Theme library, 17-color schema, 34-pair WCAG 2.2 checks, custom storage & gallery links (`theme`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.json { JsonDoc, JsonId, JsonKind }
+import std.fs
+import std.text
+import std.env
+import strutil {
+  trim, eqIgnoreAsciiCase, utf16Len, pushStr, pushByte, pushU64, pushJsonEscaped, sysAlloc
+}
+import contrast { ContrastCheck, isValidHexColor, makeCheck, sortChecks, writeChecksJson }
+import svg { beginSvg, endSvg, svgRect }
+
+pub owned struct Theme {
+  pub name: ByteBuf,
+  pub dark: bool,
+  pub installed: bool,
+  pub bar: ByteBuf,
+  pub panel: ByteBuf,
+  pub editor: ByteBuf,
+  pub paper: ByteBuf,
+  pub ink: ByteBuf,
+  pub muted: ByteBuf,
+  pub line: ByteBuf,
+  pub hover: ByteBuf,
+  pub selected: ByteBuf,
+  pub accent: ByteBuf,
+  pub button: ByteBuf,
+  pub buttonText: ByteBuf,
+  pub violet: ByteBuf,
+  pub blue: ByteBuf,
+  pub green: ByteBuf,
+  pub gold: ByteBuf,
+  pub code: ByteBuf,
+}
+
+fn bufOf(a: AllocRef, s: str) -> ByteBuf {
+  var b = ByteBuf.new(a)
+  pushStr(&mut b, s)
+  return b
+}
+
+pub fn builtinLight(a: AllocRef) -> Theme {
+  return Theme {
+    .name = bufOf(a, "Light"), .dark = false, .installed = true,
+    .bar = bufOf(a, "#fbfafb"), .panel = bufOf(a, "#f5f4f6"), .editor = bufOf(a, "#fcfbfc"),
+    .paper = bufOf(a, "#ffffff"), .ink = bufOf(a, "#26232d"), .muted = bufOf(a, "#696673"),
+    .line = bufOf(a, "#e4e1e7"), .hover = bufOf(a, "#eae7ed"), .selected = bufOf(a, "#dcfce7"),
+    .accent = bufOf(a, "#117a4b"), .button = bufOf(a, "#15803d"), .buttonText = bufOf(a, "#ffffff"),
+    .violet = bufOf(a, "#8050b5"), .blue = bufOf(a, "#2366aa"), .green = bufOf(a, "#147662"),
+    .gold = bufOf(a, "#ad5716"), .code = bufOf(a, "#f5f4f7"),
+  }
+}
+
+pub fn builtinDark(a: AllocRef) -> Theme {
+  return Theme {
+    .name = bufOf(a, "Dark"), .dark = true, .installed = true,
+    .bar = bufOf(a, "#1c1b21"), .panel = bufOf(a, "#19181e"), .editor = bufOf(a, "#1e1d24"),
+    .paper = bufOf(a, "#222128"), .ink = bufOf(a, "#eeeaf1"), .muted = bufOf(a, "#aaa6b5"),
+    .line = bufOf(a, "#35333e"), .hover = bufOf(a, "#34323d"), .selected = bufOf(a, "#193b2d"),
+    .accent = bufOf(a, "#4ade80"), .button = bufOf(a, "#15803d"), .buttonText = bufOf(a, "#ffffff"),
+    .violet = bufOf(a, "#c6a0ff"), .blue = bufOf(a, "#88bcff"), .green = bufOf(a, "#7ddac0"),
+    .gold = bufOf(a, "#ffbe85"), .code = bufOf(a, "#19181f"),
+  }
+}
+
+pub fn cloneTheme(a: AllocRef, t: &Theme) -> Theme {
+  return Theme {
+    .name = bufOf(a, t.name.asStr()), .dark = t.dark, .installed = t.installed,
+    .bar = bufOf(a, t.bar.asStr()), .panel = bufOf(a, t.panel.asStr()), .editor = bufOf(a, t.editor.asStr()),
+    .paper = bufOf(a, t.paper.asStr()), .ink = bufOf(a, t.ink.asStr()), .muted = bufOf(a, t.muted.asStr()),
+    .line = bufOf(a, t.line.asStr()), .hover = bufOf(a, t.hover.asStr()), .selected = bufOf(a, t.selected.asStr()),
+    .accent = bufOf(a, t.accent.asStr()), .button = bufOf(a, t.button.asStr()), .buttonText = bufOf(a, t.buttonText.asStr()),
+    .violet = bufOf(a, t.violet.asStr()), .blue = bufOf(a, t.blue.asStr()), .green = bufOf(a, t.green.asStr()),
+    .gold = bufOf(a, t.gold.asStr()), .code = bufOf(a, t.code.asStr()),
+  }
+}
+
+pub fn isValidThemeName(name: str) -> bool {
+  const t = trim(name)
+  const u = utf16Len(t)
+  if (u == 0 || u > 80) return false
+  if (eqIgnoreAsciiCase(t, "System")) return false
+  if (text.eq(t, ".") || text.eq(t, "..")) return false
+  if let .Some(_) = text.findStr(t, "..", 0) { return false }
+  for (var i: usize = 0; i < t.len; i++) {
+    const c = t[i]
+    if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == ':') return false
+    if (c == 0xC2 && i + 1 < t.len && t[i + 1] >= 0x80 && t[i + 1] <= 0x9F) return false
+  }
+  return true
+}
+
+pub fn isValidTheme(t: &Theme) -> bool {
+  if (!isValidThemeName(t.name.asStr())) return false
+  return isValidHexColor(t.bar.asStr()) && isValidHexColor(t.panel.asStr()) &&
+    isValidHexColor(t.editor.asStr()) && isValidHexColor(t.paper.asStr()) &&
+    isValidHexColor(t.ink.asStr()) && isValidHexColor(t.muted.asStr()) &&
+    isValidHexColor(t.line.asStr()) && isValidHexColor(t.hover.asStr()) &&
+    isValidHexColor(t.selected.asStr()) && isValidHexColor(t.accent.asStr()) &&
+    isValidHexColor(t.button.asStr()) && isValidHexColor(t.buttonText.asStr()) &&
+    isValidHexColor(t.violet.asStr()) && isValidHexColor(t.blue.asStr()) &&
+    isValidHexColor(t.green.asStr()) && isValidHexColor(t.gold.asStr()) &&
+    isValidHexColor(t.code.asStr())
+}
+
+pub fn sameThemeColors(a: &Theme, b: &Theme) -> bool {
+  return a.dark == b.dark &&
+    eqIgnoreAsciiCase(a.bar.asStr(), b.bar.asStr()) &&
+    eqIgnoreAsciiCase(a.panel.asStr(), b.panel.asStr()) &&
+    eqIgnoreAsciiCase(a.editor.asStr(), b.editor.asStr()) &&
+    eqIgnoreAsciiCase(a.paper.asStr(), b.paper.asStr()) &&
+    eqIgnoreAsciiCase(a.ink.asStr(), b.ink.asStr()) &&
+    eqIgnoreAsciiCase(a.muted.asStr(), b.muted.asStr()) &&
+    eqIgnoreAsciiCase(a.line.asStr(), b.line.asStr()) &&
+    eqIgnoreAsciiCase(a.hover.asStr(), b.hover.asStr()) &&
+    eqIgnoreAsciiCase(a.selected.asStr(), b.selected.asStr()) &&
+    eqIgnoreAsciiCase(a.accent.asStr(), b.accent.asStr()) &&
+    eqIgnoreAsciiCase(a.button.asStr(), b.button.asStr()) &&
+    eqIgnoreAsciiCase(a.buttonText.asStr(), b.buttonText.asStr()) &&
+    eqIgnoreAsciiCase(a.violet.asStr(), b.violet.asStr()) &&
+    eqIgnoreAsciiCase(a.blue.asStr(), b.blue.asStr()) &&
+    eqIgnoreAsciiCase(a.green.asStr(), b.green.asStr()) &&
+    eqIgnoreAsciiCase(a.gold.asStr(), b.gold.asStr()) &&
+    eqIgnoreAsciiCase(a.code.asStr(), b.code.asStr())
+}
+
+pub fn parseThemeFromJsonObj(a: AllocRef, doc: &JsonDoc, obj: JsonId, installed: bool) -> Option<Theme> {
+  const name = match doc.getStr(obj, "name") { .Some(s) => s, .None => { return .None } }
+  const dark = match doc.getBool(obj, "dark") { .Some(b) => b, .None => { return .None } }
+  const bar = match doc.getStr(obj, "bar") { .Some(s) => s, .None => { return .None } }
+  const panel = match doc.getStr(obj, "panel") { .Some(s) => s, .None => { return .None } }
+  const editor = match doc.getStr(obj, "editor") { .Some(s) => s, .None => { return .None } }
+  const paper = match doc.getStr(obj, "paper") { .Some(s) => s, .None => { return .None } }
+  const ink = match doc.getStr(obj, "ink") { .Some(s) => s, .None => { return .None } }
+  const muted = match doc.getStr(obj, "muted") { .Some(s) => s, .None => { return .None } }
+  const line = match doc.getStr(obj, "line") { .Some(s) => s, .None => { return .None } }
+  const hover = match doc.getStr(obj, "hover") { .Some(s) => s, .None => { return .None } }
+  const selected = match doc.getStr(obj, "selected") { .Some(s) => s, .None => { return .None } }
+  const accent = match doc.getStr(obj, "accent") { .Some(s) => s, .None => { return .None } }
+  const button = match doc.getStr(obj, "button") { .Some(s) => s, .None => { return .None } }
+  const buttonText = match doc.getStr(obj, "buttonText") { .Some(s) => s, .None => { return .None } }
+  const violet = match doc.getStr(obj, "violet") { .Some(s) => s, .None => { return .None } }
+  const blue = match doc.getStr(obj, "blue") { .Some(s) => s, .None => { return .None } }
+  const green = match doc.getStr(obj, "green") { .Some(s) => s, .None => { return .None } }
+  const gold = match doc.getStr(obj, "gold") { .Some(s) => s, .None => { return .None } }
+  const code = match doc.getStr(obj, "code") { .Some(s) => s, .None => { return .None } }
+  var t = Theme {
+    .name = bufOf(a, trim(name)), .dark = dark, .installed = installed,
+    .bar = bufOf(a, bar), .panel = bufOf(a, panel), .editor = bufOf(a, editor),
+    .paper = bufOf(a, paper), .ink = bufOf(a, ink), .muted = bufOf(a, muted),
+    .line = bufOf(a, line), .hover = bufOf(a, hover), .selected = bufOf(a, selected),
+    .accent = bufOf(a, accent), .button = bufOf(a, button), .buttonText = bufOf(a, buttonText),
+    .violet = bufOf(a, violet), .blue = bufOf(a, blue), .green = bufOf(a, green),
+    .gold = bufOf(a, gold), .code = bufOf(a, code),
+  }
+  if (!isValidTheme(&t)) return .None
+  return .Some(t)
+}
+
+pub fn parseThemeJson(a: AllocRef, jsonStr: str, installed: bool) -> Option<Theme> {
+  return match JsonDoc.parse(a, jsonStr) {
+    .Ok(doc) => parseThemeFromJsonObj(a, &doc, doc.root(), installed),
+    .Err(_) => .None,
+  }
+}
+
+/// Apply color overrides from a JSON object onto a theme; returns false if any key or hex is invalid.
+pub fn applyColorOverrides(t: &mut Theme, doc: &JsonDoc, obj: JsonId) -> bool {
+  if (doc.kind(obj) != JsonKind.Object) return false
+  var iter = doc.entries(obj)
+  while (true) {
+    const entry = match iter.next() {
+      .Some(e) => e,
+      .None => { break },
+    }
+    const val = match doc.asStr(entry.val) {
+      .Some(s) => s,
+      .None => { return false },
+    }
+    if (!isValidHexColor(val)) return false
+    const k = entry.key
+    if (text.eq(k, "bar")) { t.bar.clear()
+      pushStr(&mut t.bar, val) }
+    else if (text.eq(k, "panel")) { t.panel.clear()
+      pushStr(&mut t.panel, val) }
+    else if (text.eq(k, "editor")) { t.editor.clear()
+      pushStr(&mut t.editor, val) }
+    else if (text.eq(k, "paper")) { t.paper.clear()
+      pushStr(&mut t.paper, val) }
+    else if (text.eq(k, "ink")) { t.ink.clear()
+      pushStr(&mut t.ink, val) }
+    else if (text.eq(k, "muted")) { t.muted.clear()
+      pushStr(&mut t.muted, val) }
+    else if (text.eq(k, "line")) { t.line.clear()
+      pushStr(&mut t.line, val) }
+    else if (text.eq(k, "hover")) { t.hover.clear()
+      pushStr(&mut t.hover, val) }
+    else if (text.eq(k, "selected")) { t.selected.clear()
+      pushStr(&mut t.selected, val) }
+    else if (text.eq(k, "accent")) { t.accent.clear()
+      pushStr(&mut t.accent, val) }
+    else if (text.eq(k, "button")) { t.button.clear()
+      pushStr(&mut t.button, val) }
+    else if (text.eq(k, "buttonText")) { t.buttonText.clear()
+      pushStr(&mut t.buttonText, val) }
+    else if (text.eq(k, "violet")) { t.violet.clear()
+      pushStr(&mut t.violet, val) }
+    else if (text.eq(k, "blue")) { t.blue.clear()
+      pushStr(&mut t.blue, val) }
+    else if (text.eq(k, "green")) { t.green.clear()
+      pushStr(&mut t.green, val) }
+    else if (text.eq(k, "gold")) { t.gold.clear()
+      pushStr(&mut t.gold, val) }
+    else if (text.eq(k, "code")) { t.code.clear()
+      pushStr(&mut t.code, val) }
+    else { return false }
+  }
+  return true
+}
+
+pub fn writeThemeJson(buf: &mut ByteBuf, t: &Theme) {
+  pushStr(buf, "{\"name\":")
+  pushJsonEscaped(buf, t.name.asStr())
+  pushStr(buf, ",\"dark\":")
+  pushStr(buf, t.dark ? "true" : "false")
+  pushStr(buf, ",\"bar\":")
+    pushJsonEscaped(buf, t.bar.asStr())
+  pushStr(buf, ",\"panel\":")
+    pushJsonEscaped(buf, t.panel.asStr())
+  pushStr(buf, ",\"editor\":")
+    pushJsonEscaped(buf, t.editor.asStr())
+  pushStr(buf, ",\"paper\":")
+    pushJsonEscaped(buf, t.paper.asStr())
+  pushStr(buf, ",\"ink\":")
+    pushJsonEscaped(buf, t.ink.asStr())
+  pushStr(buf, ",\"muted\":")
+    pushJsonEscaped(buf, t.muted.asStr())
+  pushStr(buf, ",\"line\":")
+    pushJsonEscaped(buf, t.line.asStr())
+  pushStr(buf, ",\"hover\":")
+    pushJsonEscaped(buf, t.hover.asStr())
+  pushStr(buf, ",\"selected\":")
+    pushJsonEscaped(buf, t.selected.asStr())
+  pushStr(buf, ",\"accent\":")
+    pushJsonEscaped(buf, t.accent.asStr())
+  pushStr(buf, ",\"button\":")
+    pushJsonEscaped(buf, t.button.asStr())
+  pushStr(buf, ",\"buttonText\":")
+    pushJsonEscaped(buf, t.buttonText.asStr())
+  pushStr(buf, ",\"violet\":")
+    pushJsonEscaped(buf, t.violet.asStr())
+  pushStr(buf, ",\"blue\":")
+    pushJsonEscaped(buf, t.blue.asStr())
+  pushStr(buf, ",\"green\":")
+    pushJsonEscaped(buf, t.green.asStr())
+  pushStr(buf, ",\"gold\":")
+    pushJsonEscaped(buf, t.gold.asStr())
+  pushStr(buf, ",\"code\":")
+    pushJsonEscaped(buf, t.code.asStr())
+  pushByte(buf, '}')
+}
+
+/// Evaluate all 34 WCAG 2.2 contrast checks from FullBleed's contrast.json rules, sorted failing-first.
+pub fn evaluateThemeContrast(a: AllocRef, t: &Theme) -> Vec<ContrastCheck> {
+  var out = Vec<ContrastCheck>.new(a)
+  // 1. text: ink, muted, accent, violet, blue, green, gold on editor, paper, code (21)
+  _ = out.push(makeCheck("ink", t.ink.asStr(), "editor", t.editor.asStr(), false))
+  _ = out.push(makeCheck("muted", t.muted.asStr(), "editor", t.editor.asStr(), false))
+  _ = out.push(makeCheck("accent", t.accent.asStr(), "editor", t.editor.asStr(), false))
+  _ = out.push(makeCheck("violet", t.violet.asStr(), "editor", t.editor.asStr(), false))
+  _ = out.push(makeCheck("blue", t.blue.asStr(), "editor", t.editor.asStr(), false))
+  _ = out.push(makeCheck("green", t.green.asStr(), "editor", t.editor.asStr(), false))
+  _ = out.push(makeCheck("gold", t.gold.asStr(), "editor", t.editor.asStr(), false))
+
+  _ = out.push(makeCheck("ink", t.ink.asStr(), "paper", t.paper.asStr(), false))
+  _ = out.push(makeCheck("muted", t.muted.asStr(), "paper", t.paper.asStr(), false))
+  _ = out.push(makeCheck("accent", t.accent.asStr(), "paper", t.paper.asStr(), false))
+  _ = out.push(makeCheck("violet", t.violet.asStr(), "paper", t.paper.asStr(), false))
+  _ = out.push(makeCheck("blue", t.blue.asStr(), "paper", t.paper.asStr(), false))
+  _ = out.push(makeCheck("green", t.green.asStr(), "paper", t.paper.asStr(), false))
+  _ = out.push(makeCheck("gold", t.gold.asStr(), "paper", t.paper.asStr(), false))
+
+  _ = out.push(makeCheck("ink", t.ink.asStr(), "code", t.code.asStr(), false))
+  _ = out.push(makeCheck("muted", t.muted.asStr(), "code", t.code.asStr(), false))
+  _ = out.push(makeCheck("accent", t.accent.asStr(), "code", t.code.asStr(), false))
+  _ = out.push(makeCheck("violet", t.violet.asStr(), "code", t.code.asStr(), false))
+  _ = out.push(makeCheck("blue", t.blue.asStr(), "code", t.code.asStr(), false))
+  _ = out.push(makeCheck("green", t.green.asStr(), "code", t.code.asStr(), false))
+  _ = out.push(makeCheck("gold", t.gold.asStr(), "code", t.code.asStr(), false))
+
+  // 2. text: ink, muted on bar, panel (4)
+  _ = out.push(makeCheck("ink", t.ink.asStr(), "bar", t.bar.asStr(), false))
+  _ = out.push(makeCheck("muted", t.muted.asStr(), "bar", t.bar.asStr(), false))
+  _ = out.push(makeCheck("ink", t.ink.asStr(), "panel", t.panel.asStr(), false))
+  _ = out.push(makeCheck("muted", t.muted.asStr(), "panel", t.panel.asStr(), false))
+
+  // 3. text: ink on hover (1)
+  _ = out.push(makeCheck("ink", t.ink.asStr(), "hover", t.hover.asStr(), false))
+  // 4. text: accent on selected (1)
+  _ = out.push(makeCheck("accent", t.accent.asStr(), "selected", t.selected.asStr(), false))
+  // 5. text: buttonText on button (1)
+  _ = out.push(makeCheck("buttonText", t.buttonText.asStr(), "button", t.button.asStr(), false))
+
+  // 6. icon: ink, muted on bar, hover (4)
+  _ = out.push(makeCheck("ink", t.ink.asStr(), "bar", t.bar.asStr(), true))
+  _ = out.push(makeCheck("muted", t.muted.asStr(), "bar", t.bar.asStr(), true))
+  _ = out.push(makeCheck("ink", t.ink.asStr(), "hover", t.hover.asStr(), true))
+  _ = out.push(makeCheck("muted", t.muted.asStr(), "hover", t.hover.asStr(), true))
+
+  // 7. icon: accent, muted on panel (2)
+  _ = out.push(makeCheck("accent", t.accent.asStr(), "panel", t.panel.asStr(), true))
+  _ = out.push(makeCheck("muted", t.muted.asStr(), "panel", t.panel.asStr(), true))
+
+  sortChecks(&mut out)
+  return out
+}
+
+pub fn themePreviewJson(a: AllocRef, t: &Theme) -> ByteBuf {
+  var checks = evaluateThemeContrast(a, t)
+  var out = ByteBuf.new(a)
+  pushStr(&mut out, "{\"palette\":")
+  writeThemeJson(&mut out, t)
+  pushStr(&mut out, ",\"contrast\":")
+  writeChecksJson(&mut out, &checks)
+  pushByte(&mut out, '}')
+  return out
+}
+
+/// Generate the 170x78 SVG preview swatch for gallery theme confirmation sheets.
+pub fn galleryPreviewSvg(a: AllocRef, t: &Theme) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  beginSvg(&mut out, 170, 78)
+  svgRect(&mut out, 0, 0, 170, 78, 10, t.editor.asStr(), t.line.asStr(), "1.5")
+  svgRect(&mut out, 0, 0, 170, 16, 0, t.bar.asStr(), "", "")
+  svgRect(&mut out, 85, 16, 85, 62, 0, t.paper.asStr(), "", "")
+  svgRect(&mut out, 12, 26, 48, 6, 3, t.accent.asStr(), "", "")
+  svgRect(&mut out, 12, 38, 60, 4, 2, t.ink.asStr(), "", "")
+  svgRect(&mut out, 12, 48, 44, 4, 2, t.violet.asStr(), "", "")
+  svgRect(&mut out, 12, 58, 52, 4, 2, t.green.asStr(), "", "")
+  svgRect(&mut out, 96, 26, 56, 6, 3, t.ink.asStr(), "", "")
+  svgRect(&mut out, 96, 38, 62, 4, 2, t.muted.asStr(), "", "")
+  svgRect(&mut out, 96, 48, 50, 14, 4, t.code.asStr(), t.line.asStr(), "1")
+  endSvg(&mut out)
+  return out
+}
+
+/// Default macOS custom themes folder: ~/Library/Application Support/FullBleed/Themes
+pub fn defaultThemesDir(a: AllocRef, testing: bool) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  match env.get(a, "HOME") {
+    .Ok(optHome) => {
+      match optHome {
+        .Some(home) => { pushStr(&mut out, home.asStr()) },
+        .None => { pushStr(&mut out, "/tmp") },
+      }
+    },
+    .Err(_) => { pushStr(&mut out, "/tmp") },
+  }
+  pushStr(&mut out, testing ? "/Library/Application Support/FullSilk/TestThemes" : "/Library/Application Support/FullSilk/Themes")
+  return out
+}
+
+/// Load built-in Light/Dark + custom JSON themes from `themesDir` + optional catalog JSON.
+pub fn loadThemeLibrary(a: AllocRef, themesDir: str, catalogJson: str) -> Vec<Theme> {
+  var list = Vec<Theme>.new(a)
+  _ = list.push(builtinLight(a))
+  _ = list.push(builtinDark(a))
+
+  // Scan user themes directory
+  match fs.listDir(a, themesDir) {
+    .Ok(entries) => {
+      const esl = entries.asSlice()
+      for (var i: usize = 0; i < esl.len; i++) {
+        const name = esl[i].asStr()
+        if (name.len > 5 && eqIgnoreAsciiCase(name[name.len - 5..], ".json")) {
+          var full = ByteBuf.new(a)
+          pushStr(&mut full, themesDir)
+          pushByte(&mut full, '/')
+          pushStr(&mut full, name)
+          match fs.readFile(a, full.asStr()) {
+            .Ok(content) => {
+              if let .Some(t) = parseThemeJson(a, content.asStr(), true) {
+                var dup = false
+                for (var k: usize = 0; k < list.len(); k++) {
+                  if (eqIgnoreAsciiCase(list.asSlice()[k].name.asStr(), t.name.asStr())) {
+                    dup = true
+                    break
+                  }
+                }
+                if (!dup) _ = list.push(t)
+              }
+            },
+            .Err(_) => {},
+          }
+        }
+      }
+    },
+    .Err(_) => {},
+  }
+
+  // Merge uninstalled gallery palettes from catalogJson if provided
+  if (catalogJson.len > 0) {
+    match JsonDoc.parse(a, catalogJson) {
+      .Ok(doc) => {
+        if let .Some(pals) = doc.get(doc.root(), "palettes") {
+          var iter = doc.entries(pals)
+          while (true) {
+            const entry = match iter.next() {
+              .Some(e) => e,
+              .None => { break },
+            }
+            if let .Some(t) = parseThemeFromJsonObj(a, &doc, entry.val, false) {
+              var dup = false
+              for (var k: usize = 0; k < list.len(); k++) {
+                if (eqIgnoreAsciiCase(list.asSlice()[k].name.asStr(), t.name.asStr())) {
+                  dup = true
+                  break
+                }
+              }
+              if (!dup) _ = list.push(t)
+            }
+          }
+        }
+      },
+      .Err(_) => {},
+    }
+  }
+  return list
+}
+
+pub fn saveCustomTheme(a: AllocRef, themesDir: str, t: &Theme, nonce: u64) -> Result<ByteBuf, str<'static>> {
+  if (!isValidTheme(t)) return .Err("Invalid theme.")
+  _ = fs.mkdirAll(a, themesDir)
+  var filePath = ByteBuf.new(a)
+  pushStr(&mut filePath, themesDir)
+  pushStr(&mut filePath, "/theme-")
+  pushU64(&mut filePath, nonce)
+  pushStr(&mut filePath, ".json")
+  var json = ByteBuf.new(a)
+  writeThemeJson(&mut json, t)
+  pushByte(&mut json, '\n')
+  return match fs.writeFileAtomic(a, filePath.asStr(), json.asBytes()) {
+    .Ok(_) => .Ok(filePath),
+    .Err(_) => .Err("Could not save theme file."),
+  }
+}

@@ -1,0 +1,261 @@
+// YAML frontmatter detection and structured property parsing (`properties`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import std.yaml
+import std.json { JsonDoc, JsonId, JsonKind }
+import strutil { trim, pushStr, pushByte, pushU64, pushI64, sysAlloc }
+
+pub struct FrontMatter {
+  pub found: bool,
+  pub start: usize,   // byte offset of YAML body start (after opening ---\n)
+  pub end: usize,     // byte offset of YAML body end (before closing --- or ...)
+  pub after: usize,   // byte offset after closing delimiter line
+  pub lines: usize,   // total lines consumed including delimiters
+}
+
+pub owned struct PropertyRow {
+  pub key: ByteBuf,
+  pub value: ByteBuf,
+  pub depth: u64,
+  pub isGap: bool,
+  pub isRecordGap: bool,
+}
+
+fn isDelimiterLine(line: str, allowDots: bool) -> bool {
+  var end = line.len
+  while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\r')) end -= 1
+  if (end != 3) return false
+  if (line[0] == '-' && line[1] == '-' && line[2] == '-') return true
+  if (allowDots && line[0] == '.' && line[1] == '.' && line[2] == '.') return true
+  return false
+}
+
+/// Detect YAML frontmatter at offset 0 (with optional UTF-8 BOM).
+pub fn findFrontMatter(src: str, editing: bool) -> FrontMatter {
+  var none: FrontMatter = { .found = false, .start = 0, .end = 0, .after = 0, .lines = 0 }
+  var pos: usize = 0
+  // Optional UTF-8 BOM
+  if (src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF) {
+    pos = 3
+  }
+  const firstNl = match text.findByte(src, '\n', pos) {
+    .Some(at) => at,
+    .None => { return none },
+  }
+  if (!isDelimiterLine(src[pos..firstNl], false)) return none
+  const bodyStart = firstNl + 1
+  var cur = bodyStart
+  var lineCount: usize = 1
+  var hasColonOrBraces = false
+  while (cur <= src.len) {
+    const nl = match text.findByte(src, '\n', cur) {
+      .Some(at) => at,
+      .None => src.len,
+    }
+    const line = src[cur..nl]
+    lineCount += 1
+    if (isDelimiterLine(line, true)) {
+      if (!editing && !hasColonOrBraces && cur > bodyStart) {
+        return none
+      }
+      const after = (nl < src.len) ? nl + 1 : src.len
+      return FrontMatter {
+        .found = true,
+        .start = bodyStart,
+        .end = cur,
+        .after = after,
+        .lines = lineCount,
+      }
+    }
+    if (!hasColonOrBraces) {
+      for (var i: usize = 0; i < line.len; i++) {
+        if (line[i] == ':' || line[i] == '{' || line[i] == '}') {
+          hasColonOrBraces = true
+          break
+        }
+      }
+    }
+    if (nl >= src.len) break
+    cur = nl + 1
+  }
+  return none
+}
+
+fn pushScalarValue(buf: &mut ByteBuf, doc: &JsonDoc, id: JsonId) {
+  const k = doc.kind(id)
+  if (k == JsonKind.Null) {
+    pushStr(buf, "—")
+  } else if (k == JsonKind.Bool) {
+    match doc.asBool(id) {
+      .Some(b) => { pushStr(buf, b ? "true" : "false") },
+      .None => { pushStr(buf, "false") },
+    }
+  } else if (k == JsonKind.Int) {
+    match doc.asI64(id) {
+      .Some(v) => { pushI64(buf, v) },
+      .None => { pushStr(buf, "0") },
+    }
+  } else if (k == JsonKind.Float) {
+    match doc.asNumber(id) {
+      .Some(n) => { pushStr(buf, n.source()) },
+      .None => { pushStr(buf, "0") },
+    }
+  } else if (k == JsonKind.Str) {
+    match doc.asStr(id) {
+      .Some(s) => {
+        if (s.len == 0) pushStr(buf, "—")
+        else pushStr(buf, s)
+      },
+      .None => { pushStr(buf, "—") },
+    }
+  }
+}
+
+fn isScalarKind(k: JsonKind) -> bool {
+  return k == JsonKind.Null || k == JsonKind.Bool || k == JsonKind.Int || k == JsonKind.Float || k == JsonKind.Str
+}
+
+fn flattenNode(a: AllocRef, rows: &mut Vec<PropertyRow>, doc: &JsonDoc, id: JsonId, depth: u64) {
+  const clampedDepth = (depth > 8) ? 8u64 : depth
+  const k = doc.kind(id)
+  if (k == JsonKind.Object) {
+    var iter = doc.entries(id)
+    var first = true
+    while (true) {
+      const entry = match iter.next() {
+        .Some(e) => e,
+        .None => { break },
+      }
+      if (!first && clampedDepth == 0) {
+        // Optional subtle spacing between top-level nested records
+      }
+      first = false
+      const ck = doc.kind(entry.val)
+      if (isScalarKind(ck)) {
+        var kb = ByteBuf.new(a)
+        pushStr(&mut kb, entry.key)
+        var vb = ByteBuf.new(a)
+        pushScalarValue(&mut vb, doc, entry.val)
+        _ = rows.push(PropertyRow { .key = kb, .value = vb, .depth = clampedDepth, .isGap = false, .isRecordGap = false })
+      } else if (ck == JsonKind.Array) {
+        // Check if array of simple scalars -> render inline comma-separated
+        var allScalar = true
+        var count: usize = 0
+        var ci = doc.entries(entry.val)
+        while (true) {
+          match ci.next() {
+            .Some(ce) => {
+              count += 1
+              if (!isScalarKind(doc.kind(ce.val))) allScalar = false
+            },
+            .None => { break },
+          }
+        }
+        if (allScalar && count <= 8) {
+          var kb = ByteBuf.new(a)
+          pushStr(&mut kb, entry.key)
+          var vb = ByteBuf.new(a)
+          if (count == 0) {
+            pushStr(&mut vb, "[]")
+          } else {
+            var ci2 = doc.entries(entry.val)
+            var idx: usize = 0
+            while (true) {
+              match ci2.next() {
+                .Some(ce) => {
+                  if (idx > 0) pushStr(&mut vb, ", ")
+                  pushScalarValue(&mut vb, doc, ce.val)
+                  idx += 1
+                },
+                .None => { break },
+              }
+            }
+          }
+          _ = rows.push(PropertyRow { .key = kb, .value = vb, .depth = clampedDepth, .isGap = false, .isRecordGap = false })
+        } else {
+          var kb = ByteBuf.new(a)
+          pushStr(&mut kb, entry.key)
+          var vb = ByteBuf.new(a)
+          _ = rows.push(PropertyRow { .key = kb, .value = vb, .depth = clampedDepth, .isGap = false, .isRecordGap = false })
+          flattenNode(a, rows, doc, entry.val, clampedDepth + 1)
+        }
+      } else {
+        var kb = ByteBuf.new(a)
+        pushStr(&mut kb, entry.key)
+        var vb = ByteBuf.new(a)
+        _ = rows.push(PropertyRow { .key = kb, .value = vb, .depth = clampedDepth, .isGap = false, .isRecordGap = false })
+        flattenNode(a, rows, doc, entry.val, clampedDepth + 1)
+      }
+    }
+  } else if (k == JsonKind.Array) {
+    var iter = doc.entries(id)
+    var idx: u64 = 0
+    while (true) {
+      const entry = match iter.next() {
+        .Some(e) => e,
+        .None => { break },
+      }
+      if (idx > 0 && doc.kind(entry.val) == JsonKind.Object) {
+        _ = rows.push(PropertyRow { .key = ByteBuf.new(a), .value = ByteBuf.new(a), .depth = clampedDepth, .isGap = true, .isRecordGap = true })
+      }
+      const ck = doc.kind(entry.val)
+      if (isScalarKind(ck)) {
+        var kb = ByteBuf.new(a)
+        pushStr(&mut kb, "•")
+        var vb = ByteBuf.new(a)
+        pushScalarValue(&mut vb, doc, entry.val)
+        _ = rows.push(PropertyRow { .key = kb, .value = vb, .depth = clampedDepth, .isGap = false, .isRecordGap = false })
+      } else {
+        flattenNode(a, rows, doc, entry.val, clampedDepth)
+      }
+      idx += 1
+    }
+  }
+}
+
+/// Parse YAML frontmatter body into displayable PropertyRow items (tolerates empty or invalid YAML).
+pub fn parseProperties(a: AllocRef, yamlBody: str) -> Vec<PropertyRow> {
+  var rows = Vec<PropertyRow>.new(a)
+  const trimmed = trim(yamlBody)
+  if (trimmed.len == 0) return rows
+  if (yamlBody.len > 1048576) {
+    var kb = ByteBuf.new(a)
+    pushStr(&mut kb, "Error")
+    var vb = ByteBuf.new(a)
+    pushStr(&mut vb, "Frontmatter exceeds 1 MiB limit")
+    _ = rows.push(PropertyRow { .key = kb, .value = vb, .depth = 0, .isGap = false, .isRecordGap = false })
+    return rows
+  }
+  match yaml.parse(a, yamlBody) {
+    .Ok(doc) => {
+      flattenNode(a, &mut rows, &doc, doc.root(), 0)
+    },
+    .Err(_) => {
+      // Fallback: extract simple key: value lines cleanly while user edits YAML
+      var pos: usize = 0
+      while (pos < yamlBody.len) {
+        const nl = match text.findByte(yamlBody, '\n', pos) {
+          .Some(at) => at,
+          .None => yamlBody.len,
+        }
+        const rawLine = yamlBody[pos..nl]
+        const t = trim(rawLine)
+        if (t.len > 0 && t[0] != '#') {
+          if let .Some(colon) = text.findByte(t, ':', 0) {
+            var kb = ByteBuf.new(a)
+            pushStr(&mut kb, trim(t[..colon]))
+            var vb = ByteBuf.new(a)
+            const rest = trim(t[colon + 1..])
+            pushStr(&mut vb, rest.len == 0 ? "—" : rest)
+            _ = rows.push(PropertyRow { .key = kb, .value = vb, .depth = 0, .isGap = false, .isRecordGap = false })
+          }
+        }
+        if (nl >= yamlBody.len) break
+        pos = nl + 1
+      }
+    },
+  }
+  return rows
+}

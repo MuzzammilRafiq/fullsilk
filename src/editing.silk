@@ -1,0 +1,457 @@
+// Smart editing, formatting toggles, slash commands (17), and document statistics (`editing`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import strutil {
+  trim, isAsciiSpace, isAsciiDigit, containsIgnoreAsciiCase, eqIgnoreAsciiCase,
+  pushStr, pushByte, pushU64, pushJsonEscaped, utf16Len, utf16ToByteOffset, sysAlloc
+}
+import properties { findFrontMatter }
+import tables { formatTableAt }
+
+pub owned struct EditPlan {
+  pub changed: bool,
+  pub startUtf16: u64,
+  pub lengthUtf16: u64,
+  pub text: ByteBuf,
+  pub caretUtf16: u64,
+  pub selectedUtf16: u64,
+}
+
+fn noEdit(a: AllocRef, caret: u64) -> EditPlan {
+  return EditPlan {
+    .changed = false, .startUtf16 = 0, .lengthUtf16 = 0,
+    .text = ByteBuf.new(a), .caretUtf16 = caret, .selectedUtf16 = 0,
+  }
+}
+
+pub fn editPlanToJson(a: AllocRef, p: &EditPlan) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  pushStr(&mut out, "{\"changed\":")
+  pushStr(&mut out, p.changed ? "true" : "false")
+  pushStr(&mut out, ",\"start\":")
+  pushU64(&mut out, p.startUtf16)
+  pushStr(&mut out, ",\"length\":")
+  pushU64(&mut out, p.lengthUtf16)
+  pushStr(&mut out, ",\"text\":")
+  pushJsonEscaped(&mut out, p.text.asStr())
+  pushStr(&mut out, ",\"caret\":")
+  pushU64(&mut out, p.caretUtf16)
+  pushStr(&mut out, ",\"selected\":")
+  pushU64(&mut out, p.selectedUtf16)
+  pushByte(&mut out, '}')
+  return out
+}
+
+fn insideCodeFence(src: str, bytePos: usize) -> bool {
+  var inFence = false
+  var fenceChar: u8 = 0
+  var fenceLen: usize = 0
+  var pos: usize = 0
+  while (pos < bytePos && pos < src.len) {
+    const nl = match text.findByte(src, '\n', pos) { .Some(at) => at, .None => src.len }
+    const line = trim(src[pos..nl])
+    if (!inFence) {
+      if (text.startsWith(line, "```") || text.startsWith(line, "~~~")) {
+        fenceChar = line[0]
+        fenceLen = 0
+        while (fenceLen < line.len && line[fenceLen] == fenceChar) fenceLen += 1
+        inFence = true
+      }
+    } else {
+      var c: usize = 0
+      while (c < line.len && line[c] == fenceChar) c += 1
+      if (c >= fenceLen && c == line.len) inFence = false
+    }
+    if (nl >= src.len) break
+    pos = nl + 1
+  }
+  return inFence
+}
+
+/// Smart Return in Source/Visual: continue lists, tasks, numbered lists, blockquotes; exit empty items.
+pub fn smartReturn(a: AllocRef, src: str, caretUtf16: u64, selectedUtf16: u64) -> EditPlan {
+  if (selectedUtf16 > 0) return noEdit(a, caretUtf16)
+  const bytePos = utf16ToByteOffset(src, caretUtf16)
+  if (insideCodeFence(src, bytePos)) return noEdit(a, caretUtf16)
+
+  var lineStart = bytePos
+  while (lineStart > 0 && src[lineStart - 1] != '\n') lineStart -= 1
+  var lineEnd = bytePos
+  while (lineEnd < src.len && src[lineEnd] != '\n') lineEnd += 1
+  const line = src[lineStart..lineEnd]
+  var indent: usize = 0
+  while (indent < line.len && (line[indent] == ' ' || line[indent] == '\t')) indent += 1
+  const rest = line[indent..]
+  const lineStart16 = utf16Len(src[..lineStart])
+
+  // Task item: - [ ] / - [x]
+  if (rest.len >= 6 && (rest[0] == '-' || rest[0] == '*' || rest[0] == '+') &&
+      rest[1] == ' ' && rest[2] == '[' &&
+      (rest[3] == ' ' || rest[3] == 'x' || rest[3] == 'X') && rest[4] == ']' && rest[5] == ' ') {
+    const content = trim(rest[6..])
+    if (content.len == 0 && bytePos == lineEnd) {
+      return EditPlan {
+        .changed = true, .startUtf16 = lineStart16, .lengthUtf16 = utf16Len(line),
+        .text = ByteBuf.new(a), .caretUtf16 = lineStart16, .selectedUtf16 = 0,
+      }
+    }
+    var ins = ByteBuf.new(a)
+    pushByte(&mut ins, '\n')
+    pushStr(&mut ins, line[..indent])
+    pushByte(&mut ins, rest[0])
+    pushStr(&mut ins, " [ ] ")
+    const ins16 = utf16Len(ins.asStr())
+    return EditPlan {
+      .changed = true, .startUtf16 = caretUtf16, .lengthUtf16 = 0,
+      .text = ins, .caretUtf16 = caretUtf16 + ins16, .selectedUtf16 = 0,
+    }
+  }
+
+  // Bullet item: - / * / +
+  if (rest.len >= 2 && (rest[0] == '-' || rest[0] == '*' || rest[0] == '+') && rest[1] == ' ') {
+    const content = trim(rest[2..])
+    if (content.len == 0 && bytePos == lineEnd) {
+      return EditPlan {
+        .changed = true, .startUtf16 = lineStart16, .lengthUtf16 = utf16Len(line),
+        .text = ByteBuf.new(a), .caretUtf16 = lineStart16, .selectedUtf16 = 0,
+      }
+    }
+    var ins = ByteBuf.new(a)
+    pushByte(&mut ins, '\n')
+    pushStr(&mut ins, line[..indent])
+    pushByte(&mut ins, rest[0])
+    pushByte(&mut ins, ' ')
+    const ins16 = utf16Len(ins.asStr())
+    return EditPlan {
+      .changed = true, .startUtf16 = caretUtf16, .lengthUtf16 = 0,
+      .text = ins, .caretUtf16 = caretUtf16 + ins16, .selectedUtf16 = 0,
+    }
+  }
+
+  // Numbered list: 009. -> 010.
+  var dEnd: usize = 0
+  while (dEnd < rest.len && dEnd < 9 && isAsciiDigit(rest[dEnd])) dEnd += 1
+  if (dEnd > 0 && dEnd + 1 < rest.len && (rest[dEnd] == '.' || rest[dEnd] == ')') && rest[dEnd + 1] == ' ') {
+    const content = trim(rest[dEnd + 2..])
+    if (content.len == 0 && bytePos == lineEnd) {
+      return EditPlan {
+        .changed = true, .startUtf16 = lineStart16, .lengthUtf16 = utf16Len(line),
+        .text = ByteBuf.new(a), .caretUtf16 = lineStart16, .selectedUtf16 = 0,
+      }
+    }
+    var num: u64 = 0
+    for (var k: usize = 0; k < dEnd; k++) num = num * 10u64 + @cast<u64>(rest[k] - '0')
+    num += 1
+    var numBuf = ByteBuf.new(a)
+    pushU64(&mut numBuf, num)
+    var ins = ByteBuf.new(a)
+    pushByte(&mut ins, '\n')
+    pushStr(&mut ins, line[..indent])
+    // Preserve zero-padding width
+    var pad = (dEnd > numBuf.len()) ? (dEnd - numBuf.len()) : 0usize
+    while (pad > 0) {
+      pushByte(&mut ins, '0')
+      pad -= 1
+    }
+    pushStr(&mut ins, numBuf.asStr())
+    pushByte(&mut ins, rest[dEnd])
+    pushByte(&mut ins, ' ')
+    const ins16 = utf16Len(ins.asStr())
+    return EditPlan {
+      .changed = true, .startUtf16 = caretUtf16, .lengthUtf16 = 0,
+      .text = ins, .caretUtf16 = caretUtf16 + ins16, .selectedUtf16 = 0,
+    }
+  }
+
+  // Blockquote: >
+  if (rest.len >= 2 && rest[0] == '>' && rest[1] == ' ') {
+    const content = trim(rest[2..])
+    if (content.len == 0 && bytePos == lineEnd) {
+      return EditPlan {
+        .changed = true, .startUtf16 = lineStart16, .lengthUtf16 = utf16Len(line),
+        .text = ByteBuf.new(a), .caretUtf16 = lineStart16, .selectedUtf16 = 0,
+      }
+    }
+    var ins = ByteBuf.new(a)
+    pushByte(&mut ins, '\n')
+    pushStr(&mut ins, line[..indent])
+    pushStr(&mut ins, "> ")
+    const ins16 = utf16Len(ins.asStr())
+    return EditPlan {
+      .changed = true, .startUtf16 = caretUtf16, .lengthUtf16 = 0,
+      .text = ins, .caretUtf16 = caretUtf16 + ins16, .selectedUtf16 = 0,
+    }
+  }
+
+  return noEdit(a, caretUtf16)
+}
+
+/// Format Markdown action (`bold`, `italic`, `strike`, `highlight`, `code`, `link`, `image`, `math`,
+/// `heading`, `list`, `task`, `number`, `quote`, `table`, `table:CxR`, `fence`, `diagram`, `callout:TYPE`, `properties`, `formatTable`).
+pub fn formatAction(a: AllocRef, src: str, op: str, selStartUtf16: u64, selLenUtf16: u64) -> EditPlan {
+  if (text.eq(op, "formatTable")) {
+    var tf = formatTableAt(a, src, selStartUtf16)
+    return EditPlan {
+      .changed = tf.changed, .startUtf16 = tf.startUtf16, .lengthUtf16 = tf.lengthUtf16,
+      .text = tf.text, .caretUtf16 = tf.caretUtf16, .selectedUtf16 = 0,
+    }
+  }
+
+  const startByte = utf16ToByteOffset(src, selStartUtf16)
+  const endByte = utf16ToByteOffset(src, selStartUtf16 + selLenUtf16)
+  const selected = src[startByte..endByte]
+
+  // Document properties: jump or insert at top
+  if (text.eq(op, "properties")) {
+    const fm = findFrontMatter(src, true)
+    if (fm.found) {
+      return EditPlan {
+        .changed = false, .startUtf16 = 0, .lengthUtf16 = 0,
+        .text = ByteBuf.new(a), .caretUtf16 = utf16Len(src[..fm.start]), .selectedUtf16 = 0,
+      }
+    }
+    var ins = ByteBuf.new(a)
+    pushStr(&mut ins, "---\ntitle: \"\"\n---\n\n")
+    return EditPlan {
+      .changed = true, .startUtf16 = 0, .lengthUtf16 = 0,
+      .text = ins, .caretUtf16 = 12, .selectedUtf16 = 0,
+    }
+  }
+
+  // Inline wrap / unwrap toggles
+  var wrapL: str = ""
+  var wrapR: str = ""
+  var placeholder: str = ""
+  if (text.eq(op, "bold")) { wrapL = "**"
+    wrapR = "**"
+    placeholder = "bold" }
+  else if (text.eq(op, "italic")) { wrapL = "*"
+    wrapR = "*"
+    placeholder = "italic" }
+  else if (text.eq(op, "strike")) { wrapL = "~~"
+    wrapR = "~~"
+    placeholder = "removed" }
+  else if (text.eq(op, "highlight")) { wrapL = "=="
+    wrapR = "=="
+    placeholder = "marked text" }
+  else if (text.eq(op, "code")) { wrapL = "`"
+    wrapR = "`"
+    placeholder = "code" }
+  else if (text.eq(op, "link")) { wrapL = "["
+    wrapR = "](https://)"
+    placeholder = "title" }
+  else if (text.eq(op, "image")) { wrapL = "!["
+    wrapR = "](image.png)"
+    placeholder = "description" }
+  else if (text.eq(op, "math")) { wrapL = "$$"
+    wrapR = "$$"
+    placeholder = "x^2" }
+
+  if (wrapL.len > 0) {
+    // Check unwrap
+    if (selLenUtf16 > 0 && startByte >= wrapL.len && endByte + wrapR.len <= src.len &&
+        text.eq(src[startByte - wrapL.len..startByte], wrapL) &&
+        text.eq(src[endByte..endByte + wrapR.len], wrapR)) {
+      var out = ByteBuf.new(a)
+      pushStr(&mut out, selected)
+      const wl16 = utf16Len(wrapL)
+      const wr16 = utf16Len(wrapR)
+      return EditPlan {
+        .changed = true,
+        .startUtf16 = selStartUtf16 - wl16,
+        .lengthUtf16 = selLenUtf16 + wl16 + wr16,
+        .text = out,
+        .caretUtf16 = selStartUtf16 - wl16,
+        .selectedUtf16 = selLenUtf16,
+      }
+    }
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, wrapL)
+    const inner = (selected.len > 0) ? selected : placeholder
+    pushStr(&mut out, inner)
+    pushStr(&mut out, wrapR)
+    const wl16 = utf16Len(wrapL)
+    return EditPlan {
+      .changed = true,
+      .startUtf16 = selStartUtf16,
+      .lengthUtf16 = selLenUtf16,
+      .text = out,
+      .caretUtf16 = selStartUtf16 + wl16,
+      .selectedUtf16 = utf16Len(inner),
+    }
+  }
+
+  // Line prefix toggles: heading, list, task, number, quote
+  if (text.eq(op, "heading") || text.eq(op, "list") || text.eq(op, "task") || text.eq(op, "number") || text.eq(op, "quote")) {
+    var blockStart = startByte
+    while (blockStart > 0 && src[blockStart - 1] != '\n') blockStart -= 1
+    var blockEnd = endByte
+    while (blockEnd < src.len && src[blockEnd] != '\n') blockEnd += 1
+    const region = src[blockStart..blockEnd]
+    var out = ByteBuf.new(a)
+    const prefix: str = text.eq(op, "heading") ? "## " : (text.eq(op, "list") ? "- " : (text.eq(op, "task") ? "- [ ] " : (text.eq(op, "quote") ? "> " : "1. ")))
+    var pos: usize = 0
+    var num: u64 = 1
+    while (pos <= region.len) {
+      const nl = match text.findByte(region, '\n', pos) { .Some(at) => at, .None => region.len }
+      const line = region[pos..nl]
+      if (pos > 0) pushByte(&mut out, '\n')
+      if (text.eq(op, "number")) {
+        pushU64(&mut out, num)
+        pushStr(&mut out, ". ")
+        pushStr(&mut out, line)
+        num += 1
+      } else if (text.startsWith(line, prefix)) {
+        pushStr(&mut out, line[prefix.len..])
+      } else {
+        pushStr(&mut out, prefix)
+        pushStr(&mut out, line)
+      }
+      if (nl >= region.len) break
+      pos = nl + 1
+    }
+    const bs16 = utf16Len(src[..blockStart])
+    const out16 = utf16Len(out.asStr())
+    return EditPlan {
+      .changed = true, .startUtf16 = bs16, .lengthUtf16 = utf16Len(region),
+      .text = out, .caretUtf16 = bs16 + out16, .selectedUtf16 = 0,
+    }
+  }
+
+  // Block inserts: fence, diagram, callout:TYPE, table[:CxR]
+  var out = ByteBuf.new(a)
+  if (text.eq(op, "fence")) {
+    pushStr(&mut out, "```silk\n")
+    pushStr(&mut out, selected.len > 0 ? selected : "// code")
+    pushStr(&mut out, "\n```")
+    return EditPlan {
+      .changed = true, .startUtf16 = selStartUtf16, .lengthUtf16 = selLenUtf16,
+      .text = out, .caretUtf16 = selStartUtf16 + 8, .selectedUtf16 = selected.len > 0 ? selLenUtf16 : 7,
+    }
+  }
+  if (text.eq(op, "diagram")) {
+    pushStr(&mut out, "```mermaid\nflowchart LR\n  A[Start] --> B[Finish]\n```")
+    const out16 = utf16Len(out.asStr())
+    return EditPlan {
+      .changed = true, .startUtf16 = selStartUtf16, .lengthUtf16 = selLenUtf16,
+      .text = out, .caretUtf16 = selStartUtf16 + out16, .selectedUtf16 = 0,
+    }
+  }
+  if (text.startsWith(op, "callout:")) {
+    const kind = op[8..]
+    pushStr(&mut out, "> [!")
+    pushStr(&mut out, kind)
+    pushStr(&mut out, "]\n> ")
+    pushStr(&mut out, selected.len > 0 ? selected : "Note text")
+    const out16 = utf16Len(out.asStr())
+    return EditPlan {
+      .changed = true, .startUtf16 = selStartUtf16, .lengthUtf16 = selLenUtf16,
+      .text = out, .caretUtf16 = selStartUtf16 + out16, .selectedUtf16 = 0,
+    }
+  }
+  if (text.eq(op, "table") || text.startsWith(op, "table:")) {
+    var cols: usize = 2
+    var rows: usize = 1
+    if (text.startsWith(op, "table:")) {
+      const dims = op[6..]
+      if let .Some(xPos) = text.findByte(dims, 'x', 0) {
+        var c: usize = 0
+        for (var k: usize = 0; k < xPos; k++) if (isAsciiDigit(dims[k])) c = c * 10 + @cast<usize>(dims[k] - '0')
+        var r: usize = 0
+        for (var k = xPos + 1; k < dims.len; k++) if (isAsciiDigit(dims[k])) r = r * 10 + @cast<usize>(dims[k] - '0')
+        if (c >= 1 && c <= 24) cols = c
+        if (r >= 1 && r <= 100) rows = r
+      }
+    }
+    pushByte(&mut out, '|')
+    for (var c: usize = 0; c < cols; c++) {
+      pushStr(&mut out, " Column ")
+      pushU64(&mut out, @cast<u64>(c + 1))
+      pushStr(&mut out, " |")
+    }
+    pushStr(&mut out, "\n|")
+    for (var c: usize = 0; c < cols; c++) pushStr(&mut out, " --- |")
+    for (var r: usize = 0; r < rows; r++) {
+      pushStr(&mut out, "\n|")
+      for (var c: usize = 0; c < cols; c++) pushStr(&mut out, "     |")
+    }
+    return EditPlan {
+      .changed = true, .startUtf16 = selStartUtf16, .lengthUtf16 = selLenUtf16,
+      .text = out, .caretUtf16 = selStartUtf16 + 2, .selectedUtf16 = 8,
+    }
+  }
+  return noEdit(a, selStartUtf16)
+}
+
+/// Filter all 17 FullBleed slash commands by query and return JSON array of `{id, label}`.
+pub fn filterSlashCommandsJson(a: AllocRef, query: str) -> ByteBuf {
+  const ids: [17]str = {
+    "table", "callout:NOTE", "callout:TIP", "callout:IMPORTANT", "callout:WARNING", "callout:CAUTION",
+    "fence", "diagram", "task", "list", "number", "heading", "quote", "math", "image", "link", "properties"
+  }
+  const labels: [17]str = {
+    "Table…", "Note", "Tip", "Important", "Warning", "Caution",
+    "Code block…", "Mermaid diagram", "Task list", "Bullet list", "Numbered list",
+    "Heading", "Quote", "Math", "Image", "Link", "Document properties"
+  }
+  var out = ByteBuf.new(a)
+  pushByte(&mut out, '[')
+  var count: usize = 0
+  for (var i: usize = 0; i < 17; i++) {
+    const aliasHit = (i == 16) && containsIgnoreAsciiCase("frontmatter", query)
+    if (query.len == 0 || containsIgnoreAsciiCase(labels[i], query) || containsIgnoreAsciiCase(ids[i], query) || aliasHit) {
+      if (count > 0) pushByte(&mut out, ',')
+      pushStr(&mut out, "{\"id\":")
+      pushJsonEscaped(&mut out, ids[i])
+      pushStr(&mut out, ",\"label\":")
+      pushJsonEscaped(&mut out, labels[i])
+      pushByte(&mut out, '}')
+      count += 1
+    }
+  }
+  pushByte(&mut out, ']')
+  return out
+}
+
+/// Compute document statistics JSON: words, readingMinutes (220 WPM), line, col, chars.
+pub fn documentStatsJson(a: AllocRef, src: str, caretUtf16: u64) -> ByteBuf {
+  var words: u64 = 0
+  var inWord = false
+  for (var i: usize = 0; i < src.len; i++) {
+    const c = src[i]
+    const sep = isAsciiSpace(c) || c == '|'
+    if (sep) {
+      inWord = false
+    } else if (!inWord) {
+      inWord = true
+      words += 1
+    }
+  }
+  const readMins: u64 = (words == 0) ? 0u64 : (words + 219u64) / 220u64
+  const bytePos = utf16ToByteOffset(src, caretUtf16)
+  var line: u64 = 1
+  var col: u64 = 1
+  for (var i: usize = 0; i < bytePos && i < src.len; i++) {
+    if (src[i] == '\n') {
+      line += 1
+      col = 1
+    } else if ((src[i] & 0xC0) != 0x80) {
+      col += 1
+    }
+  }
+  var out = ByteBuf.new(a)
+  pushStr(&mut out, "{\"words\":")
+  pushU64(&mut out, words)
+  pushStr(&mut out, ",\"minutes\":")
+  pushU64(&mut out, readMins)
+  pushStr(&mut out, ",\"line\":")
+  pushU64(&mut out, line)
+  pushStr(&mut out, ",\"col\":")
+  pushU64(&mut out, col)
+  pushStr(&mut out, ",\"chars\":")
+  pushU64(&mut out, utf16Len(src))
+  pushByte(&mut out, '}')
+  return out
+}

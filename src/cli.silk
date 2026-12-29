@@ -1,0 +1,301 @@
+// FullBleed command-line interface (`cli`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.json { JsonDoc, JsonKind }
+import std.io
+import std.fs
+import std.text
+import strutil {
+  parseU64, isMarkdownExt, pushStr, pushByte, pushU64, pushJsonEscaped, sysAlloc
+}
+import transport { MAX_AGENT_BYTES, resolveSocketPath, cliSocketCall }
+import mcp { runMcpServer }
+
+extern fn read(fd: i32, buf: *void, count: usize) -> isize
+extern fn fb_host_open_files_in_app(filesJson: *const u8) -> i32
+
+pub fn cliFail(msg: str) -> i32 {
+  io.eprint("fullsilk: ")
+  io.eprintln(msg)
+  return 1
+}
+
+fn printHelp() {
+  io.println("Usage: fullsilk <command> [options]")
+  io.println("")
+  io.println("Commands:")
+  io.println("  open FILE...                  Open Markdown files in FullSilk")
+  io.println("  list                          List open tabs")
+  io.println("  read                          Read active document and selection")
+  io.println("  new                           Create a new untitled tab")
+  io.println("  activate ID                   Switch to tab ID")
+  io.println("  replace --revision R --find F (--text T | --stdin)")
+  io.println("  append  --revision R (--text T | --stdin)")
+  io.println("  themes                        List available themes")
+  io.println("  theme-preview --base B [--colors JSON]")
+  io.println("  theme-create  --name N --base B [--colors JSON]")
+  io.println("  theme-use     --name N")
+  io.println("  theme-pair    --light L --dark D")
+  io.println("  mcp [--edit]                  Run stdio MCP server")
+  io.println("  --version, -v                 Show version")
+  io.println("  --help, -h                    Show this help")
+}
+
+fn readStdinBounded(a: AllocRef) -> Result<ByteBuf, str<'static>> {
+  var buf = ByteBuf.new(a)
+  var chunk: [8192]u8 = {}
+  while (true) {
+    const n = unsafe { read(0, @cast<*void>(&mut chunk[0]), 8192usize) }
+    if (n < 0) return .Err("Could not read stdin.")
+    if (n == 0) break
+    const count = @cast<usize>(n)
+    if (buf.len() + count > MAX_AGENT_BYTES) return .Err("Maximum request size is 4 MiB.")
+    const sl: &[u8] = unsafe { { .ptr = @cast<*const u8>(&chunk[0]), .len = count } }
+    _ = buf.pushBytes(sl)
+  }
+  return .Ok(buf)
+}
+
+fn sendAndPrint(a: AllocRef, reqJson: str) -> i32 {
+  var sockPath = resolveSocketPath(a, true)
+  match cliSocketCall(a, sockPath.asStr(), reqJson) {
+    .Ok(reply) => {
+      match JsonDoc.parse(a, reply.asStr()) {
+        .Ok(doc) => {
+          if let .Some(errMsg) = doc.getStr(doc.root(), "error") {
+            return cliFail(errMsg)
+          }
+        },
+        .Err(_) => {},
+      }
+      io.println(reply.asStr())
+      return 0
+    },
+    .Err(e) => { return cliFail(e) },
+  }
+}
+
+pub fn isCliInvocation(argv0: str) -> bool {
+  return text.eq(argv0, "fullsilk") || text.endsWith(argv0, "/fullsilk") ||
+    text.eq(argv0, "silkbleed") || text.endsWith(argv0, "/silkbleed") ||
+    text.eq(argv0, "fullbleed") || text.endsWith(argv0, "/fullbleed")
+}
+
+pub fn runCli(a: AllocRef, args: &Vec<str<'static>>) -> i32 {
+  const sl = args.asSlice()
+  if (sl.len <= 1) {
+    printHelp()
+    return 0
+  }
+  const cmd = sl[1]
+  if (text.eq(cmd, "-v") || text.eq(cmd, "--version")) {
+    if (sl.len > 2) return cliFail("Usage: fullbleed --version")
+    io.println("0.5.0")
+    return 0
+  }
+  if (text.eq(cmd, "-h") || text.eq(cmd, "--help")) {
+    printHelp()
+    return 0
+  }
+
+  // mcp [--edit]
+  if (text.eq(cmd, "mcp")) {
+    var allowEdit = false
+    for (var i: usize = 2; i < sl.len; i++) {
+      if (text.eq(sl[i], "--edit")) {
+        allowEdit = true
+      } else if (text.eq(sl[i], "--help") || text.eq(sl[i], "-h")) {
+        io.println("Usage: fullbleed mcp [--edit]")
+        return 0
+      } else {
+        return cliFail("Usage: fullbleed mcp [--edit]")
+      }
+    }
+    return runMcpServer(a, allowEdit)
+  }
+
+  // open FILE...
+  if (text.eq(cmd, "open")) {
+    if (sl.len <= 2) return cliFail("Expected Markdown files.")
+    var filesJson = ByteBuf.new(a)
+    pushByte(&mut filesJson, '[')
+    for (var i: usize = 2; i < sl.len; i++) {
+      if (!isMarkdownExt(sl[i]) || !fs.exists(a, sl[i])) {
+        return cliFail("Expected Markdown files.")
+      }
+      if (i > 2) pushByte(&mut filesJson, ',')
+      pushJsonEscaped(&mut filesJson, sl[i])
+    }
+    pushByte(&mut filesJson, ']')
+    if let .Ok(cstr) = filesJson.asCStr() {
+      const rc = unsafe { fb_host_open_files_in_app(cstr) }
+      if (rc != 0) return cliFail("Could not open Markdown files.")
+      return 0
+    }
+    return cliFail("Could not open Markdown files.")
+  }
+
+  // Simple no-arg socket commands: list, read, new, themes
+  if (text.eq(cmd, "list") || text.eq(cmd, "read") || text.eq(cmd, "new") || text.eq(cmd, "themes")) {
+    if (sl.len == 3 && (text.eq(sl[2], "--help") || text.eq(sl[2], "-h"))) {
+      io.print("Usage: fullbleed ")
+      io.println(cmd)
+      return 0
+    }
+    if (sl.len > 2) return cliFail("Unexpected arguments.")
+    var req = ByteBuf.new(a)
+    pushStr(&mut req, "{\"op\":")
+    pushJsonEscaped(&mut req, cmd)
+    pushByte(&mut req, '}')
+    return sendAndPrint(a, req.asStr())
+  }
+
+  // activate ID
+  if (text.eq(cmd, "activate")) {
+    if (sl.len != 3) return cliFail("Usage: fullbleed activate ID")
+    const id = match parseU64(sl[2]) {
+      .Some(v) => v,
+      .None => { return cliFail("Expected tab ID.") },
+    }
+    if (id == 0 || id > 4294967295u64) return cliFail("Expected tab ID.")
+    var req = ByteBuf.new(a)
+    pushStr(&mut req, "{\"op\":\"activate\",\"id\":")
+    pushU64(&mut req, id)
+    pushByte(&mut req, '}')
+    return sendAndPrint(a, req.asStr())
+  }
+
+  // replace / append
+  if (text.eq(cmd, "replace") || text.eq(cmd, "append")) {
+    const isReplace = text.eq(cmd, "replace")
+    var rev: str = ""
+    var findStr: str = ""
+    var textVal = ByteBuf.new(a)
+    var hasText = false
+    var useStdin = false
+    var i: usize = 2
+    while (i < sl.len) {
+      if (text.eq(sl[i], "--help") || text.eq(sl[i], "-h")) {
+        io.println(isReplace ? "Usage: fullbleed replace --revision R --find F (--text T | --stdin)" : "Usage: fullbleed append --revision R (--text T | --stdin)")
+        return 0
+      } else if (text.eq(sl[i], "--revision") && i + 1 < sl.len) {
+        rev = sl[i + 1]
+        i += 2
+      } else if (isReplace && text.eq(sl[i], "--find") && i + 1 < sl.len) {
+        findStr = sl[i + 1]
+        i += 2
+      } else if (text.eq(sl[i], "--text") && i + 1 < sl.len) {
+        if (hasText || useStdin) return cliFail("Duplicate text flag.")
+        pushStr(&mut textVal, sl[i + 1])
+        hasText = true
+        i += 2
+      } else if (text.eq(sl[i], "--stdin")) {
+        if (hasText || useStdin) return cliFail("Duplicate text flag.")
+        useStdin = true
+        i += 1
+      } else {
+        return cliFail("Invalid arguments.")
+      }
+    }
+    if (rev.len == 0) return cliFail("Empty revision.")
+    if (isReplace && findStr.len == 0) return cliFail("Empty find.")
+    if (useStdin) {
+      match readStdinBounded(a) {
+        .Ok(b) => { textVal = b
+          hasText = true },
+        .Err(e) => { return cliFail(e) },
+      }
+    }
+    if (!hasText) return cliFail("Missing --text or --stdin.")
+    var req = ByteBuf.new(a)
+    pushStr(&mut req, "{\"op\":")
+    pushJsonEscaped(&mut req, cmd)
+    pushStr(&mut req, ",\"revision\":")
+    pushJsonEscaped(&mut req, rev)
+    if (isReplace) {
+      pushStr(&mut req, ",\"find\":")
+      pushJsonEscaped(&mut req, findStr)
+    }
+    pushStr(&mut req, ",\"text\":")
+    pushJsonEscaped(&mut req, textVal.asStr())
+    pushByte(&mut req, '}')
+    return sendAndPrint(a, req.asStr())
+  }
+
+  // theme-preview / theme-create / theme-use / theme-pair
+  if (text.eq(cmd, "theme-preview") || text.eq(cmd, "theme-create") || text.eq(cmd, "theme-use") || text.eq(cmd, "theme-pair")) {
+    var base: str = ""
+    var name: str = ""
+    var light: str = ""
+    var dark: str = ""
+    var colors: str = "{}"
+    var i: usize = 2
+    while (i < sl.len) {
+      if (text.eq(sl[i], "--help") || text.eq(sl[i], "-h")) {
+        io.print("Usage: fullbleed ")
+        io.println(cmd)
+        return 0
+      } else if (text.eq(sl[i], "--base") && i + 1 < sl.len) {
+        base = sl[i + 1]
+          i += 2
+      } else if (text.eq(sl[i], "--name") && i + 1 < sl.len) {
+        name = sl[i + 1]
+          i += 2
+      } else if (text.eq(sl[i], "--light") && i + 1 < sl.len) {
+        light = sl[i + 1]
+          i += 2
+      } else if (text.eq(sl[i], "--dark") && i + 1 < sl.len) {
+        dark = sl[i + 1]
+          i += 2
+      } else if (text.eq(sl[i], "--colors") && i + 1 < sl.len) {
+        colors = sl[i + 1]
+          i += 2
+      } else {
+        return cliFail("Invalid arguments.")
+      }
+    }
+    // Validate colors JSON if provided
+    match JsonDoc.parse(a, colors) {
+      .Ok(cdoc) => {
+        if (cdoc.kind(cdoc.root()) != JsonKind.Object) return cliFail("Expected JSON object for --colors.")
+      },
+      .Err(_) => { return cliFail("Invalid JSON for --colors.") },
+    }
+    var req = ByteBuf.new(a)
+    if (text.eq(cmd, "theme-preview")) {
+      if (base.len == 0) return cliFail("Empty base.")
+      pushStr(&mut req, "{\"op\":\"theme_preview\",\"base\":")
+      pushJsonEscaped(&mut req, base)
+      pushStr(&mut req, ",\"colors\":")
+      pushStr(&mut req, colors)
+      pushByte(&mut req, '}')
+    } else if (text.eq(cmd, "theme-create")) {
+      if (name.len == 0) return cliFail("Empty name.")
+      if (base.len == 0) return cliFail("Empty base.")
+      pushStr(&mut req, "{\"op\":\"theme_create\",\"name\":")
+      pushJsonEscaped(&mut req, name)
+      pushStr(&mut req, ",\"base\":")
+      pushJsonEscaped(&mut req, base)
+      pushStr(&mut req, ",\"colors\":")
+      pushStr(&mut req, colors)
+      pushByte(&mut req, '}')
+    } else if (text.eq(cmd, "theme-use")) {
+      if (name.len == 0) return cliFail("Empty name.")
+      pushStr(&mut req, "{\"op\":\"theme_use\",\"name\":")
+      pushJsonEscaped(&mut req, name)
+      pushByte(&mut req, '}')
+    } else {
+      if (light.len == 0) return cliFail("Empty light.")
+      if (dark.len == 0) return cliFail("Empty dark.")
+      pushStr(&mut req, "{\"op\":\"theme_pair\",\"light\":")
+      pushJsonEscaped(&mut req, light)
+      pushStr(&mut req, ",\"dark\":")
+      pushJsonEscaped(&mut req, dark)
+      pushByte(&mut req, '}')
+    }
+    return sendAndPrint(a, req.asStr())
+  }
+
+  return cliFail("Unknown command. Run `fullbleed --help`.")
+}

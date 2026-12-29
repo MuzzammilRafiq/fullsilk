@@ -1,0 +1,468 @@
+// FullBleed Silk entrypoint & C ABI exports for the macOS AppKit/TextKit host (`main`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.json { JsonDoc, JsonKind }
+import std.env
+import std.text
+import strutil {
+  sysAlloc, cstrToStr, toHeapCString, freeHeapCString, isMarkdownExt,
+  pushStr, pushByte, pushU64, pushJsonEscaped
+}
+import svg { PaletteColors, tintSvg }
+import theme {
+  Theme, parseThemeJson, writeThemeJson, cloneTheme, applyColorOverrides,
+  themePreviewJson, galleryPreviewSvg, isValidThemeName, saveCustomTheme
+}
+import markdown { parsePage, pageToJson }
+import highlight { highlightJsonUtf16, languageCatalogJson }
+import export_html { exportHtml }
+import paste_html { htmlToMarkdown }
+import tables { isInsideTableCell }
+import editing { smartReturn, formatAction, editPlanToJson, filterSlashCommandsJson, documentStatsJson }
+import find { findMatchesJson, replaceAllText }
+import model {
+  AppState, Document, initAppState, makeRevisionId, activeThemeIndex,
+  findThemeIndex, isAllowedRemoteImageUrl
+}
+import transport {
+  AgentServer, newClosedServer, resolveSocketPath, startAgentServer,
+  stopAgentServer, pollAcceptClient, readSocketRequest, writeSocketReplyAndClose
+}
+import agent { handleAgentRequest }
+import mcp { mcpConfigJson }
+import cli { isCliInvocation, runCli }
+
+extern fn fb_host_run_gui(argc: i32, argv: **u8) -> i32
+
+var gInitialized: bool = false
+var gStatePtr: *AppState = nullptr
+var gServerPtr: *AgentServer = nullptr
+
+fn getState() -> *AppState {
+  unsafe {
+    if (!gInitialized) {
+      const a = sysAlloc()
+      if let .Ok(raw) = a.alloc({ .size = Type.sizeOf<AppState>(), .align = Type.alignOf<AppState>() }) {
+        gStatePtr = @cast<*AppState>(raw)
+        *gStatePtr = initAppState(a, "/tmp/fullbleed-themes", "", false)
+      }
+      if let .Ok(rawS) = a.alloc({ .size = Type.sizeOf<AgentServer>(), .align = Type.alignOf<AgentServer>() }) {
+        gServerPtr = @cast<*AgentServer>(rawS)
+        *gServerPtr = newClosedServer(a)
+      }
+      gInitialized = true
+    }
+    return gStatePtr
+  }
+}
+
+pub unsafe export fn fb_silk_free(ptr: *u8) {
+  freeHeapCString(ptr)
+}
+
+pub unsafe export fn fb_silk_init(themesDir: *const u8, catalogJson: *const u8, testing: i32) {
+  const a = sysAlloc()
+  const dir = cstrToStr(themesDir)
+  const cat = cstrToStr(catalogJson)
+  unsafe {
+    if (!gInitialized) {
+      if let .Ok(raw) = a.alloc({ .size = Type.sizeOf<AppState>(), .align = Type.alignOf<AppState>() }) {
+        gStatePtr = @cast<*AppState>(raw)
+        *gStatePtr = initAppState(a, dir, cat, testing != 0)
+      }
+      if let .Ok(rawS) = a.alloc({ .size = Type.sizeOf<AgentServer>(), .align = Type.alignOf<AgentServer>() }) {
+        gServerPtr = @cast<*AgentServer>(rawS)
+        *gServerPtr = newClosedServer(a)
+      }
+      gInitialized = true
+    } else {
+      *gStatePtr = initAppState(a, dir, cat, testing != 0)
+    }
+  }
+}
+
+pub unsafe export fn fb_silk_set_system_dark(dark: i32) {
+  unsafe {
+    var st = getState()
+    if (st != nullptr) (*st).systemDark = (dark != 0)
+  }
+}
+
+pub unsafe export fn fb_silk_set_access(level: u64) -> i32 {
+  unsafe {
+    var st = getState()
+    if (st == nullptr || gServerPtr == nullptr) return -1
+    (*st).prefs.access = level
+    if (level == 0) {
+      stopAgentServer(&mut *gServerPtr)
+      return 0
+    }
+    const a = sysAlloc()
+    var sockPath = resolveSocketPath(a, (*st).testing)
+    if ((*gServerPtr).listenFd >= 0 && text.eq((*gServerPtr).sockPath.asStr(), sockPath.asStr())) {
+      (*gServerPtr).epoch += 1
+      return 0
+    }
+    return match startAgentServer(a, &mut *gServerPtr, sockPath.asStr()) {
+      .Ok(_) => 0,
+      .Err(_) => -1,
+    }
+  }
+}
+
+pub unsafe export fn fb_silk_poll_agent() -> i32 {
+  unsafe {
+    var st = getState()
+    if (st == nullptr || gServerPtr == nullptr) return 0
+    const client = pollAcceptClient(&*gServerPtr)
+    if (client < 0) return 0
+    const a = sysAlloc()
+    var mutatedDoc = false
+    var mutatedTheme = false
+    match readSocketRequest(a, client) {
+      .Ok(req) => {
+        var reply = handleAgentRequest(a, &mut *st, req.asStr(), &mut mutatedDoc, &mut mutatedTheme)
+        writeSocketReplyAndClose(client, reply.asStr())
+      },
+      .Err(errMsg) => {
+        var errBuf = ByteBuf.new(a)
+        pushStr(&mut errBuf, "{\"error\":")
+        pushJsonEscaped(&mut errBuf, errMsg)
+        pushByte(&mut errBuf, '}')
+        writeSocketReplyAndClose(client, errBuf.asStr())
+      },
+    }
+    var mask: i32 = 0
+    if (mutatedDoc) mask = mask | 1
+    if (mutatedTheme) mask = mask | 2
+    return mask
+  }
+}
+
+pub unsafe export fn fb_silk_parse_page(src: *const u8, generation: u64, editingProps: i32) -> *u8 {
+  const a = sysAlloc()
+  var page = parsePage(a, cstrToStr(src), generation, editingProps != 0)
+  var json = pageToJson(a, &page)
+  return toHeapCString(json.asStr())
+}
+
+pub unsafe export fn fb_silk_highlight(lang: *const u8, code: *const u8) -> *u8 {
+  const a = sysAlloc()
+  var json = highlightJsonUtf16(a, cstrToStr(lang), cstrToStr(code))
+  return toHeapCString(json.asStr())
+}
+
+pub unsafe export fn fb_silk_language_catalog() -> *u8 {
+  const a = sysAlloc()
+  var json = languageCatalogJson(a)
+  return toHeapCString(json.asStr())
+}
+
+pub unsafe export fn fb_silk_tint_svg(svgPtr: *const u8, themeJsonPtr: *const u8) -> *u8 {
+  const a = sysAlloc()
+  const rawSvg = cstrToStr(svgPtr)
+  const tj = cstrToStr(themeJsonPtr)
+  if let .Some(t) = parseThemeJson(a, tj, true) {
+    const pal = PaletteColors {
+      .ink = t.ink.asStr(),
+      .muted = t.muted.asStr(),
+      .selected = t.selected.asStr(),
+      .accent = t.accent.asStr(),
+      .blue = t.blue.asStr(),
+      .green = t.green.asStr(),
+      .gold = t.gold.asStr(),
+      .violet = t.violet.asStr(),
+      .paper = t.paper.asStr(),
+      .code = t.code.asStr(),
+      .line = t.line.asStr(),
+      .hover = t.hover.asStr(),
+    }
+    var tinted = tintSvg(a, rawSvg, &pal)
+    return toHeapCString(tinted.asStr())
+  }
+  return toHeapCString(rawSvg)
+}
+
+pub unsafe export fn fb_silk_export_html(title: *const u8, src: *const u8) -> *u8 {
+  const a = sysAlloc()
+  var html = exportHtml(a, cstrToStr(title), cstrToStr(src))
+  return toHeapCString(html.asStr())
+}
+
+pub unsafe export fn fb_silk_paste_html(html: *const u8) -> *u8 {
+  const a = sysAlloc()
+  var md = htmlToMarkdown(a, cstrToStr(html))
+  return toHeapCString(md.asStr())
+}
+
+pub unsafe export fn fb_silk_smart_return(src: *const u8, caret: u64, selected: u64) -> *u8 {
+  const a = sysAlloc()
+  var plan = smartReturn(a, cstrToStr(src), caret, selected)
+  var json = editPlanToJson(a, &plan)
+  return toHeapCString(json.asStr())
+}
+
+pub unsafe export fn fb_silk_format_action(src: *const u8, op: *const u8, selStart: u64, selLen: u64) -> *u8 {
+  const a = sysAlloc()
+  var plan = formatAction(a, cstrToStr(src), cstrToStr(op), selStart, selLen)
+  var json = editPlanToJson(a, &plan)
+  return toHeapCString(json.asStr())
+}
+
+pub unsafe export fn fb_silk_is_table_cell(src: *const u8, caret: u64) -> i32 {
+  const a = sysAlloc()
+  return isInsideTableCell(a, cstrToStr(src), caret) ? 1 : 0
+}
+
+pub unsafe export fn fb_silk_slash_commands(query: *const u8) -> *u8 {
+  const a = sysAlloc()
+  var json = filterSlashCommandsJson(a, cstrToStr(query))
+  return toHeapCString(json.asStr())
+}
+
+pub unsafe export fn fb_silk_stats(src: *const u8, caret: u64) -> *u8 {
+  const a = sysAlloc()
+  var json = documentStatsJson(a, cstrToStr(src), caret)
+  return toHeapCString(json.asStr())
+}
+
+pub unsafe export fn fb_silk_find(src: *const u8, query: *const u8, exact: i32, useRegex: i32) -> *u8 {
+  const a = sysAlloc()
+  var json = findMatchesJson(a, cstrToStr(src), cstrToStr(query), exact != 0, useRegex != 0)
+  return toHeapCString(json.asStr())
+}
+
+pub unsafe export fn fb_silk_replace_all(src: *const u8, query: *const u8, repl: *const u8, exact: i32, useRegex: i32) -> *u8 {
+  const a = sysAlloc()
+  var out = replaceAllText(a, cstrToStr(src), cstrToStr(query), cstrToStr(repl), exact != 0, useRegex != 0)
+  return toHeapCString(out.asStr())
+}
+
+pub unsafe export fn fb_silk_themes_json() -> *u8 {
+  const a = sysAlloc()
+  unsafe {
+    var st = getState()
+    var out = ByteBuf.new(a)
+    const activeIdx = activeThemeIndex(&*st)
+    const tsl = (*st).themes.asSlice()
+    pushStr(&mut out, "{\"appearance\":")
+    pushJsonEscaped(&mut out, (*st).prefs.appearance.asStr())
+    pushStr(&mut out, ",\"light\":")
+    pushJsonEscaped(&mut out, (*st).prefs.lightTheme.asStr())
+    pushStr(&mut out, ",\"dark\":")
+    pushJsonEscaped(&mut out, (*st).prefs.darkTheme.asStr())
+    pushStr(&mut out, ",\"active\":")
+    pushJsonEscaped(&mut out, tsl[activeIdx].name.asStr())
+    pushStr(&mut out, ",\"themes\":[")
+    for (var i: usize = 0; i < tsl.len; i++) {
+      if (i > 0) pushByte(&mut out, ',')
+      writeThemeJson(&mut out, &tsl[i])
+    }
+    pushStr(&mut out, "]}")
+    return toHeapCString(out.asStr())
+  }
+}
+
+pub unsafe export fn fb_silk_active_theme_json() -> *u8 {
+  const a = sysAlloc()
+  unsafe {
+    var st = getState()
+    const activeIdx = activeThemeIndex(&*st)
+    var out = ByteBuf.new(a)
+    writeThemeJson(&mut out, &(*st).themes.asSlice()[activeIdx])
+    return toHeapCString(out.asStr())
+  }
+}
+
+fn dispatchInternal(a: AllocRef, reqStr: str) -> ByteBuf {
+  unsafe {
+    var st = getState()
+    const savedAccess = (*st).prefs.access
+    (*st).prefs.access = 2
+    var md = false
+    var mt = false
+    var res = handleAgentRequest(a, &mut *st, reqStr, &mut md, &mut mt)
+    (*st).prefs.access = savedAccess
+    return res
+  }
+}
+
+pub unsafe export fn fb_silk_theme_preview(base: *const u8, colorsJson: *const u8) -> *u8 {
+  const a = sysAlloc()
+  var req = ByteBuf.new(a)
+  pushStr(&mut req, "{\"op\":\"theme_preview\",\"base\":")
+  pushJsonEscaped(&mut req, cstrToStr(base))
+  pushStr(&mut req, ",\"colors\":")
+  const cj = cstrToStr(colorsJson)
+  pushStr(&mut req, cj.len > 0 ? cj : "{}")
+  pushByte(&mut req, '}')
+  var res = dispatchInternal(a, req.asStr())
+  return toHeapCString(res.asStr())
+}
+
+pub unsafe export fn fb_silk_theme_create(name: *const u8, base: *const u8, colorsJson: *const u8) -> *u8 {
+  const a = sysAlloc()
+  var req = ByteBuf.new(a)
+  pushStr(&mut req, "{\"op\":\"theme_create\",\"name\":")
+  pushJsonEscaped(&mut req, cstrToStr(name))
+  pushStr(&mut req, ",\"base\":")
+  pushJsonEscaped(&mut req, cstrToStr(base))
+  pushStr(&mut req, ",\"colors\":")
+  const cj = cstrToStr(colorsJson)
+  pushStr(&mut req, cj.len > 0 ? cj : "{}")
+  pushByte(&mut req, '}')
+  var res = dispatchInternal(a, req.asStr())
+  return toHeapCString(res.asStr())
+}
+
+pub unsafe export fn fb_silk_theme_use(name: *const u8) -> *u8 {
+  const a = sysAlloc()
+  var req = ByteBuf.new(a)
+  pushStr(&mut req, "{\"op\":\"theme_use\",\"name\":")
+  pushJsonEscaped(&mut req, cstrToStr(name))
+  pushByte(&mut req, '}')
+  var res = dispatchInternal(a, req.asStr())
+  return toHeapCString(res.asStr())
+}
+
+pub unsafe export fn fb_silk_theme_pair(light: *const u8, dark: *const u8) -> *u8 {
+  const a = sysAlloc()
+  var req = ByteBuf.new(a)
+  pushStr(&mut req, "{\"op\":\"theme_pair\",\"light\":")
+  pushJsonEscaped(&mut req, cstrToStr(light))
+  pushStr(&mut req, ",\"dark\":")
+  pushJsonEscaped(&mut req, cstrToStr(dark))
+  pushByte(&mut req, '}')
+  var res = dispatchInternal(a, req.asStr())
+  return toHeapCString(res.asStr())
+}
+
+pub unsafe export fn fb_silk_gallery_svg(themeJsonPtr: *const u8) -> *u8 {
+  const a = sysAlloc()
+  if let .Some(t) = parseThemeJson(a, cstrToStr(themeJsonPtr), false) {
+    var svgOut = galleryPreviewSvg(a, &t)
+    return toHeapCString(svgOut.asStr())
+  }
+  return toHeapCString("")
+}
+
+pub unsafe export fn fb_silk_mcp_config(binPath: *const u8, access: u64) -> *u8 {
+  const a = sysAlloc()
+  var cfg = mcpConfigJson(a, cstrToStr(binPath), access)
+  return toHeapCString(cfg.asStr())
+}
+
+pub unsafe export fn fb_silk_sync_tabs(tabsJson: *const u8, activeIndex: usize) {
+  const a = sysAlloc()
+  unsafe {
+    var st = getState()
+    match JsonDoc.parse(a, cstrToStr(tabsJson)) {
+      .Ok(doc) => {
+        if (doc.kind(doc.root()) != JsonKind.Array) return
+        var nextTabs = Vec<Document>.new(a)
+        var iter = doc.entries(doc.root())
+        while (true) {
+          const e = match iter.next() { .Some(x) => x, .None => { break } }
+          const id = match doc.getU64(e.val, "id") { .Some(v) => v, .None => 1u64 }
+          const name = match doc.getStr(e.val, "name") { .Some(s) => s, .None => "Untitled" }
+          const path = match doc.getStr(e.val, "path") { .Some(s) => s, .None => "" }
+          const source = match doc.getStr(e.val, "source") { .Some(s) => s, .None => "" }
+          const rev = match doc.getStr(e.val, "revision") { .Some(s) => s, .None => "" }
+          const dirty = match doc.getBool(e.val, "dirty") { .Some(b) => b, .None => false }
+          const selStart = match doc.getU64(e.val, "selStart") { .Some(v) => v, .None => 0u64 }
+          const selLen = match doc.getU64(e.val, "selLen") { .Some(v) => v, .None => 0u64 }
+          var nb = ByteBuf.new(a)
+          pushStr(&mut nb, name)
+          var pb = ByteBuf.new(a)
+          pushStr(&mut pb, path)
+          var sb = ByteBuf.new(a)
+          pushStr(&mut sb, source)
+          var ssb = ByteBuf.new(a)
+          pushStr(&mut ssb, source)
+          var rb = ByteBuf.new(a)
+          if (rev.len > 0) pushStr(&mut rb, rev)
+          else {
+            (*st).revSeq += 1
+            rb = makeRevisionId(a, id, (*st).revSeq)
+          }
+          if (id >= (*st).nextGen) (*st).nextGen = id + 1
+          _ = nextTabs.push(Document {
+            .generation = id,
+            .name = nb,
+            .path = pb,
+            .source = sb,
+            .savedSource = ssb,
+            .revision = rb,
+            .dirty = dirty,
+            .crlf = false,
+            .editingProperties = false,
+            .selStart = selStart,
+            .selLen = selLen,
+            .sourceScrollY = 0.0,
+            .previewScrollY = 0.0,
+          })
+        }
+        if (nextTabs.len() > 0) {
+          (*st).tabs = nextTabs
+          (*st).activeIndex = (activeIndex < (*st).tabs.len()) ? activeIndex : 0usize
+        }
+      },
+      .Err(_) => {},
+    }
+  }
+}
+
+pub unsafe export fn fb_silk_snapshot_tabs() -> *u8 {
+  const a = sysAlloc()
+  unsafe {
+    var st = getState()
+    var out = ByteBuf.new(a)
+    pushStr(&mut out, "{\"activeIndex\":")
+    pushU64(&mut out, @cast<u64>((*st).activeIndex))
+    pushStr(&mut out, ",\"tabs\":[")
+    const tsl = (*st).tabs.asSlice()
+    for (var i: usize = 0; i < tsl.len; i++) {
+      if (i > 0) pushByte(&mut out, ',')
+      pushStr(&mut out, "{\"id\":")
+      pushU64(&mut out, tsl[i].generation)
+      pushStr(&mut out, ",\"name\":")
+      pushJsonEscaped(&mut out, tsl[i].name.asStr())
+      pushStr(&mut out, ",\"path\":")
+      pushJsonEscaped(&mut out, tsl[i].path.asStr())
+      pushStr(&mut out, ",\"source\":")
+      pushJsonEscaped(&mut out, tsl[i].source.asStr())
+      pushStr(&mut out, ",\"revision\":")
+      pushJsonEscaped(&mut out, tsl[i].revision.asStr())
+      pushStr(&mut out, ",\"dirty\":")
+      pushStr(&mut out, tsl[i].dirty ? "true" : "false")
+      pushStr(&mut out, ",\"selStart\":")
+      pushU64(&mut out, tsl[i].selStart)
+      pushStr(&mut out, ",\"selLen\":")
+      pushU64(&mut out, tsl[i].selLen)
+      pushByte(&mut out, '}')
+    }
+    pushStr(&mut out, "]}")
+    return toHeapCString(out.asStr())
+  }
+}
+
+pub unsafe export fn fb_silk_validate_image_url(url: *const u8) -> i32 {
+  return isAllowedRemoteImageUrl(cstrToStr(url)) ? 1 : 0
+}
+
+pub unsafe export fn fb_silk_is_markdown_path(path: *const u8) -> i32 {
+  return isMarkdownExt(cstrToStr(path)) ? 1 : 0
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  const a = sysAlloc()
+  var args = match unsafe { env.argsFromMain(a, argc, argv) } {
+    .Ok(v) => v,
+    .Err(_) => { return 1 },
+  }
+  if (args.len() > 0 && isCliInvocation(args.asSlice()[0])) {
+    return runCli(a, &args)
+  }
+  return unsafe { fb_host_run_gui(argc, argv) }
+}

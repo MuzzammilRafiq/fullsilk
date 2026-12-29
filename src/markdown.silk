@@ -1,0 +1,1340 @@
+// FullBleed Markdown parser, block layout planner, and Page JSON serializer (`markdown`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import strutil {
+  trim, trimLeftSpaces, isAsciiSpace, isAsciiDigit, isAsciiHex, eqIgnoreAsciiCase,
+  pushStr, pushByte, pushU64, pushJsonEscaped, utf16Len, sysAlloc
+}
+import emoji { lookupEmoji }
+import properties { findFrontMatter, parseProperties, PropertyRow }
+import tables { splitPipeCells, parseDelimiterRow, alignName }
+import math { renderMathSvg }
+import diagrams { renderDiagramSvg }
+
+pub owned struct Run {
+  pub n: u64,              // UTF-16 code units consumed in source
+  pub kind: ByteBuf,       // "text"|"break"|"hide"|"comment"|"html"|"rule"|"inline"|"keycap"|"link"|"image"|"emoji"|"footnote"|"definition"|"math"|"bullet"|"task"|"quote"|"quoteEnd"|"alert"|"details"|"detailsEnd"|"language"|"code"|"diagram"|"equation"|"table"|"row"|"cell"|"properties"|"editProperties"|"yaml"|"propertyKey"|"propertyValue"|"propertyEnd"
+  pub text: ByteBuf,       // visible text
+  pub arg: ByteBuf,        // url / lang / alert kind / align / task "yes"|"no" / depth
+  pub rendered: ByteBuf,   // untinted <svg...> for diagram/math/equation
+  pub foreground: ByteBuf, // validated #rrggbb override
+  pub decoration: ByteBuf, // "u"|"sup"|"sub"|""
+  pub tone: ByteBuf,       // palette key: "ink"|"muted"|"accent"|"blue"|"green"|"gold"|"violet"
+  pub size: u64,           // pt size (16 default, 33 H1, 24 H2, 20 H3, 17 H4-6, 14 code)
+  pub bold: bool,
+  pub italic: bool,
+  pub strike: bool,
+  pub marked: bool,
+  pub sourceTone: ByteBuf,
+  pub folded: bool,
+}
+
+pub owned struct Heading {
+  pub level: u64,
+  pub line: u64,
+  pub title: ByteBuf,
+}
+
+pub struct TableLines {
+  pub first: u64,
+  pub last: u64,
+}
+
+pub owned struct FootnoteDef {
+  pub id: ByteBuf,
+  pub body: ByteBuf,
+}
+
+pub owned struct BlockCard {
+  pub first: usize,
+  pub end: usize,
+  pub symbol: ByteBuf,
+  pub alert: ByteBuf,
+  pub tone: ByteBuf,
+  pub code: bool,
+  pub diagram: bool,
+  pub lang: ByteBuf,
+  pub fenceStartUtf16: u64,
+  pub sourceText: ByteBuf,
+}
+
+pub owned struct Page {
+  pub generation: u64,
+  pub runs: Vec<Run>,
+  pub headings: Vec<Heading>,
+  pub tables: Vec<TableLines>,
+  pub footnotes: Vec<FootnoteDef>,
+  pub cards: Vec<BlockCard>,
+  pub editingProperties: bool,
+  pub lengthUtf16: u64,
+}
+
+fn makeRun(a: AllocRef, kind: str, n: u64, textVal: str, tone: str, size: u64) -> Run {
+  var kb = ByteBuf.new(a)
+    pushStr(&mut kb, kind)
+  var tb = ByteBuf.new(a)
+    pushStr(&mut tb, textVal)
+  var tnb = ByteBuf.new(a)
+    pushStr(&mut tnb, tone)
+  var st = ByteBuf.new(a)
+    pushStr(&mut st, tone)
+  return Run {
+    .n = n,
+    .kind = kb,
+    .text = tb,
+    .arg = ByteBuf.new(a),
+    .rendered = ByteBuf.new(a),
+    .foreground = ByteBuf.new(a),
+    .decoration = ByteBuf.new(a),
+    .tone = tnb,
+    .size = size,
+    .bold = false,
+    .italic = false,
+    .strike = false,
+    .marked = false,
+    .sourceTone = st,
+    .folded = false,
+  }
+}
+
+fn isKeycapText(s: str) -> bool {
+  if (s.len == 0 || s.len > 64) return false
+  if (utf16Len(s) > 16) return false
+  return text.startsWith(s, "⌘") || text.startsWith(s, "⇧") || text.startsWith(s, "⌥") || text.startsWith(s, "⌃")
+}
+
+fn normalizeHexColor(a: AllocRef, raw: str) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  const t = trim(raw)
+  if (t.len == 7 && t[0] == '#') {
+    for (var i: usize = 1; i < 7; i++) if (!isAsciiHex(t[i])) return out
+    pushStr(&mut out, t)
+  } else if (t.len == 4 && t[0] == '#') {
+    for (var i: usize = 1; i < 4; i++) if (!isAsciiHex(t[i])) return out
+    pushByte(&mut out, '#')
+    pushByte(&mut out, t[1])
+      pushByte(&mut out, t[1])
+    pushByte(&mut out, t[2])
+      pushByte(&mut out, t[2])
+    pushByte(&mut out, t[3])
+      pushByte(&mut out, t[3])
+  }
+  return out
+}
+
+fn parseInline(
+  a: AllocRef,
+  runs: &mut Vec<Run>,
+  s: str,
+  size: u64,
+  baseTone: str,
+  bold: bool,
+  italic: bool,
+  strike: bool,
+  marked: bool,
+  fg: str,
+  deco: str,
+  folded: bool,
+  depth: usize,
+) {
+  if (s.len == 0) return
+  if (depth > 12) {
+    var r = makeRun(a, "text", utf16Len(s), s, baseTone, size)
+    r.bold = bold
+      r.italic = italic
+      r.strike = strike
+      r.marked = marked
+      r.folded = folded
+    if (fg.len > 0) pushStr(&mut r.foreground, fg)
+    if (deco.len > 0) pushStr(&mut r.decoration, deco)
+    _ = runs.push(r)
+    return
+  }
+
+  var i: usize = 0
+  var plainStart: usize = 0
+
+  while (i < s.len) {
+    const c = s[i]
+    var handled = false
+
+    // Backslash escape
+    if (c == '\\' && i + 1 < s.len && !isAsciiSpace(s[i + 1])) {
+      if (i > plainStart) {
+        var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+        pr.bold = bold
+          pr.italic = italic
+          pr.strike = strike
+          pr.marked = marked
+          pr.folded = folded
+        if (fg.len > 0) pushStr(&mut pr.foreground, fg)
+        if (deco.len > 0) pushStr(&mut pr.decoration, deco)
+        _ = runs.push(pr)
+      }
+      var hr = makeRun(a, "hide", 1, "", "muted", size)
+        hr.folded = folded
+        _ = runs.push(hr)
+      var er = makeRun(a, "text", utf16Len(s[i + 1..i + 2]), s[i + 1..i + 2], baseTone, size)
+      er.bold = bold
+        er.italic = italic
+        er.strike = strike
+        er.marked = marked
+        er.folded = folded
+      if (fg.len > 0) pushStr(&mut er.foreground, fg)
+      if (deco.len > 0) pushStr(&mut er.decoration, deco)
+      _ = runs.push(er)
+      i += 2
+      plainStart = i
+      continue
+    }
+
+    // Inline code `...`
+    if (c == '`') {
+      var ticks: usize = 0
+      while (i + ticks < s.len && s[i + ticks] == '`') ticks += 1
+      var endPos = i + ticks
+      var foundEnd = false
+      while (endPos + ticks <= s.len) {
+        var ok = true
+        for (var k: usize = 0; k < ticks; k++) {
+          if (s[endPos + k] != '`') {
+            ok = false
+            break
+          }
+        }
+        if (ok && (endPos + ticks == s.len || s[endPos + ticks] != '`')) { foundEnd = true
+          break }
+        endPos += 1
+      }
+      if (foundEnd) {
+        if (i > plainStart) {
+          var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+          pr.bold = bold
+            pr.italic = italic
+            pr.strike = strike
+            pr.marked = marked
+            pr.folded = folded
+          if (fg.len > 0) pushStr(&mut pr.foreground, fg)
+          if (deco.len > 0) pushStr(&mut pr.decoration, deco)
+          _ = runs.push(pr)
+        }
+        const inner = s[i + ticks..endPos]
+        const trimmedInner = (inner.len >= 2 && inner[0] == ' ' && inner[inner.len - 1] == ' ') ? inner[1..inner.len - 1] : inner
+        const knd: str = isKeycapText(trimmedInner) ? "keycap" : "inline"
+        var hr1 = makeRun(a, "hide", @cast<u64>(ticks), "", "muted", 14)
+          hr1.folded = folded
+          _ = runs.push(hr1)
+        var cr = makeRun(a, knd, utf16Len(inner), trimmedInner, knd.len == 6 && text.eq(knd, "keycap") ? "ink" : "accent", 14)
+        cr.folded = folded
+        _ = runs.push(cr)
+        var hr2 = makeRun(a, "hide", @cast<u64>(ticks), "", "muted", 14)
+          hr2.folded = folded
+          _ = runs.push(hr2)
+        i = endPos + ticks
+        plainStart = i
+        handled = true
+      }
+    }
+
+    // Inline math $...$ (not $$)
+    if (!handled && c == '$' && (i + 1 < s.len && s[i + 1] != '$' && !isAsciiSpace(s[i + 1]))) {
+      if let .Some(endPos) = text.findByte(s, '$', i + 1) {
+        if (endPos > i + 1 && !isAsciiSpace(s[endPos - 1])) {
+          const expr = s[i + 1..endPos]
+          var svgBuf = renderMathSvg(a, expr, false)
+          if (svgBuf.len() > 0) {
+            if (i > plainStart) {
+              var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+              pr.bold = bold
+                pr.italic = italic
+                pr.strike = strike
+                pr.marked = marked
+                pr.folded = folded
+              _ = runs.push(pr)
+            }
+            var mr = makeRun(a, "math", utf16Len(s[i..endPos + 1]), expr, "ink", 16)
+            mr.rendered = svgBuf
+            mr.folded = folded
+            _ = runs.push(mr)
+            i = endPos + 1
+            plainStart = i
+            handled = true
+          }
+        }
+      }
+    }
+
+    // Image ![alt](url)
+    if (!handled && c == '!' && i + 1 < s.len && s[i + 1] == '[') {
+      if let .Some(closeBr) = text.findByte(s, ']', i + 2) {
+        if (closeBr + 1 < s.len && s[closeBr + 1] == '(') {
+          var p = closeBr + 2
+          var pDepth: usize = 1
+          while (p < s.len && pDepth > 0) {
+            if (s[p] == '\\' && p + 1 < s.len) { p += 2
+              continue }
+            if (s[p] == '(') pDepth += 1
+            else if (s[p] == ')') pDepth -= 1
+            if (pDepth > 0) p += 1
+          }
+          if (p < s.len && s[p] == ')') {
+            if (i > plainStart) {
+              var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+              pr.bold = bold
+                pr.italic = italic
+                pr.strike = strike
+                pr.marked = marked
+                pr.folded = folded
+              _ = runs.push(pr)
+            }
+            const alt = s[i + 2..closeBr]
+            var dest = trim(s[closeBr + 2..p])
+            if (dest.len >= 2 && dest[0] == '<') {
+              if let .Some(gt) = text.findByte(dest, '>', 1) { dest = dest[1..gt] }
+            } else if let .Some(sp) = text.findByte(dest, ' ', 0) {
+              dest = dest[..sp]
+            }
+            var ir = makeRun(a, "image", utf16Len(s[i..p + 1]), alt.len > 0 ? alt : "Image", "muted", 14)
+            pushStr(&mut ir.arg, dest)
+            ir.folded = folded
+            _ = runs.push(ir)
+            i = p + 1
+            plainStart = i
+            handled = true
+          }
+        }
+      }
+    }
+
+    // Footnote reference [^id]
+    if (!handled && c == '[' && i + 2 < s.len && s[i + 1] == '^') {
+      if let .Some(closeBr) = text.findByte(s, ']', i + 2) {
+        if (closeBr > i + 2 && (closeBr + 1 >= s.len || s[closeBr + 1] != ':')) {
+          if (i > plainStart) {
+            var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+            pr.bold = bold
+              pr.italic = italic
+              pr.strike = strike
+              pr.marked = marked
+              pr.folded = folded
+            _ = runs.push(pr)
+          }
+          const fid = s[i + 2..closeBr]
+          var fr = makeRun(a, "footnote", utf16Len(s[i..closeBr + 1]), fid, "accent", 12)
+          pushStr(&mut fr.arg, fid)
+          pushStr(&mut fr.decoration, "sup")
+          fr.folded = folded
+          _ = runs.push(fr)
+          i = closeBr + 1
+          plainStart = i
+          handled = true
+        }
+      }
+    }
+
+    // Link [label](url)
+    if (!handled && c == '[') {
+      if let .Some(closeBr) = text.findByte(s, ']', i + 1) {
+        if (closeBr + 1 < s.len && s[closeBr + 1] == '(') {
+          var p = closeBr + 2
+          var pDepth: usize = 1
+          while (p < s.len && pDepth > 0) {
+            if (s[p] == '\\' && p + 1 < s.len) { p += 2
+              continue }
+            if (s[p] == '(') pDepth += 1
+            else if (s[p] == ')') pDepth -= 1
+            if (pDepth > 0) p += 1
+          }
+          if (p < s.len && s[p] == ')') {
+            if (i > plainStart) {
+              var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+              pr.bold = bold
+                pr.italic = italic
+                pr.strike = strike
+                pr.marked = marked
+                pr.folded = folded
+              _ = runs.push(pr)
+            }
+            const label = s[i + 1..closeBr]
+            const url = trim(s[closeBr + 2..p])
+            var h1 = makeRun(a, "hide", 1, "", "muted", size)
+              h1.folded = folded
+              _ = runs.push(h1)
+            var lr = makeRun(a, "link", utf16Len(label), label, "accent", size)
+            pushStr(&mut lr.arg, url)
+            pushStr(&mut lr.decoration, "u")
+            lr.bold = bold
+              lr.italic = italic
+              lr.strike = strike
+              lr.marked = marked
+              lr.folded = folded
+            _ = runs.push(lr)
+            var h2 = makeRun(a, "hide", utf16Len(s[closeBr..p + 1]), "", "muted", size)
+              h2.folded = folded
+              _ = runs.push(h2)
+            i = p + 1
+            plainStart = i
+            handled = true
+          }
+        }
+      }
+    }
+
+    // Emphasis: ***, **, *, ~~, ==
+    if (!handled && ((c == '*' && i + 2 < s.len && s[i + 1] == '*' && s[i + 2] == '*') ||
+                     (c == '_' && i + 2 < s.len && s[i + 1] == '_' && s[i + 2] == '_'))) {
+      const marker = s[i..i + 3]
+      if let .Some(endPos) = text.findStr(s, marker, i + 3) {
+        if (endPos > i + 3) {
+          if (i > plainStart) {
+            var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+            pr.bold = bold
+              pr.italic = italic
+              pr.strike = strike
+              pr.marked = marked
+              pr.folded = folded
+            _ = runs.push(pr)
+          }
+          var h1 = makeRun(a, "hide", 3, "", "muted", size)
+            h1.folded = folded
+            _ = runs.push(h1)
+          parseInline(a, runs, s[i + 3..endPos], size, baseTone, true, true, strike, marked, fg, deco, folded, depth + 1)
+          var h2 = makeRun(a, "hide", 3, "", "muted", size)
+            h2.folded = folded
+            _ = runs.push(h2)
+          i = endPos + 3
+          plainStart = i
+          handled = true
+        }
+      }
+    }
+
+    if (!handled && i + 1 < s.len && ((c == '*' && s[i + 1] == '*') || (c == '_' && s[i + 1] == '_') ||
+                                      (c == '~' && s[i + 1] == '~') || (c == '=' && s[i + 1] == '='))) {
+      const marker = s[i..i + 2]
+      if let .Some(endPos) = text.findStr(s, marker, i + 2) {
+        if (endPos > i + 2) {
+          if (i > plainStart) {
+            var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+            pr.bold = bold
+              pr.italic = italic
+              pr.strike = strike
+              pr.marked = marked
+              pr.folded = folded
+            _ = runs.push(pr)
+          }
+          var h1 = makeRun(a, "hide", 2, "", "muted", size)
+            h1.folded = folded
+            _ = runs.push(h1)
+          parseInline(
+            a, runs, s[i + 2..endPos], size, baseTone,
+            bold || c == '*' || c == '_',
+            italic,
+            strike || c == '~',
+            marked || c == '=',
+            fg, deco, folded, depth + 1
+          )
+          var h2 = makeRun(a, "hide", 2, "", "muted", size)
+            h2.folded = folded
+            _ = runs.push(h2)
+          i = endPos + 2
+          plainStart = i
+          handled = true
+        }
+      }
+    }
+
+    if (!handled && (c == '*' || (c == '_' && (i == 0 || isAsciiSpace(s[i - 1]))))) {
+      if (i + 1 < s.len && !isAsciiSpace(s[i + 1])) {
+        if let .Some(endPos) = text.findByte(s, c, i + 1) {
+          if (endPos > i + 1 && !isAsciiSpace(s[endPos - 1])) {
+            if (i > plainStart) {
+              var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+              pr.bold = bold
+                pr.italic = italic
+                pr.strike = strike
+                pr.marked = marked
+                pr.folded = folded
+              _ = runs.push(pr)
+            }
+            var h1 = makeRun(a, "hide", 1, "", "muted", size)
+              h1.folded = folded
+              _ = runs.push(h1)
+            parseInline(a, runs, s[i + 1..endPos], size, baseTone, bold, true, strike, marked, fg, deco, folded, depth + 1)
+            var h2 = makeRun(a, "hide", 1, "", "muted", size)
+              h2.folded = folded
+              _ = runs.push(h2)
+            i = endPos + 1
+            plainStart = i
+            handled = true
+          }
+        }
+      }
+    }
+
+    // Emoji shortcode :name:
+    if (!handled && c == ':' && i + 2 < s.len && !isAsciiSpace(s[i + 1])) {
+      if let .Some(endColon) = text.findByte(s, ':', i + 1) {
+        if (endColon > i + 1 && endColon - i <= 49) {
+          const codeName = s[i + 1..endColon]
+          if let .Some(glyph) = lookupEmoji(codeName) {
+            if (i > plainStart) {
+              var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+              pr.bold = bold
+                pr.italic = italic
+                pr.strike = strike
+                pr.marked = marked
+                pr.folded = folded
+              _ = runs.push(pr)
+            }
+            var er = makeRun(a, "emoji", utf16Len(s[i..endColon + 1]), glyph, baseTone, size)
+            er.folded = folded
+            _ = runs.push(er)
+            i = endColon + 1
+            plainStart = i
+            handled = true
+          }
+        }
+      }
+    }
+
+    // Inline HTML allowlist (<br>, <mark>, <span style="color:...">, <kbd>, <u>, <sup>, <sub>, <b>, <i>, <del>, <code>, <!-- ... -->)
+    if (!handled && c == '<') {
+      if (i + 4 <= s.len && text.startsWith(s[i..], "<!--")) {
+        if let .Some(cend) = text.findStr(s, "-->", i + 4) {
+          if (i > plainStart) {
+            var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+            pr.bold = bold
+              pr.italic = italic
+              pr.strike = strike
+              pr.marked = marked
+              pr.folded = folded
+            _ = runs.push(pr)
+          }
+          var cm = makeRun(a, "comment", utf16Len(s[i..cend + 3]), "", "muted", size)
+          cm.folded = folded
+          _ = runs.push(cm)
+          i = cend + 3
+          plainStart = i
+          handled = true
+        }
+      } else if let .Some(gt) = text.findByte(s, '>', i + 1) {
+        const tag = trim(s[i + 1..gt])
+        if (eqIgnoreAsciiCase(tag, "br") || eqIgnoreAsciiCase(tag, "br/") || eqIgnoreAsciiCase(tag, "br /")) {
+          if (i > plainStart) {
+            var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+            pr.bold = bold
+              pr.italic = italic
+              pr.strike = strike
+              pr.marked = marked
+              pr.folded = folded
+            _ = runs.push(pr)
+          }
+          var br = makeRun(a, "html", utf16Len(s[i..gt + 1]), "\n", baseTone, size)
+          br.folded = folded
+          _ = runs.push(br)
+          i = gt + 1
+          plainStart = i
+          handled = true
+        } else if (tag.len > 0 && tag[0] != '/') {
+          var tEnd: usize = 0
+          while (tEnd < tag.len && !isAsciiSpace(tag[tEnd]) && tag[tEnd] != '/') tEnd += 1
+          const tName = tag[..tEnd]
+          if (eqIgnoreAsciiCase(tName, "mark") || eqIgnoreAsciiCase(tName, "span") || eqIgnoreAsciiCase(tName, "kbd") ||
+              eqIgnoreAsciiCase(tName, "code") || eqIgnoreAsciiCase(tName, "u") || eqIgnoreAsciiCase(tName, "sup") ||
+              eqIgnoreAsciiCase(tName, "sub") || eqIgnoreAsciiCase(tName, "b") || eqIgnoreAsciiCase(tName, "strong") ||
+              eqIgnoreAsciiCase(tName, "i") || eqIgnoreAsciiCase(tName, "em") || eqIgnoreAsciiCase(tName, "del") || eqIgnoreAsciiCase(tName, "s")) {
+            var closeTag = ByteBuf.new(a)
+            pushStr(&mut closeTag, "</")
+            pushStr(&mut closeTag, tName)
+            pushByte(&mut closeTag, '>')
+            if let .Some(cPos) = text.findStr(s, closeTag.asStr(), gt + 1) {
+              if (i > plainStart) {
+                var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+                pr.bold = bold
+                  pr.italic = italic
+                  pr.strike = strike
+                  pr.marked = marked
+                  pr.folded = folded
+                _ = runs.push(pr)
+              }
+              var h1 = makeRun(a, "hide", utf16Len(s[i..gt + 1]), "", "muted", size)
+                h1.folded = folded
+                _ = runs.push(h1)
+              const inner = s[gt + 1..cPos]
+              if (eqIgnoreAsciiCase(tName, "kbd") || eqIgnoreAsciiCase(tName, "code")) {
+                const knd: str = (eqIgnoreAsciiCase(tName, "kbd") || isKeycapText(inner)) ? "keycap" : "inline"
+                var kr = makeRun(a, knd, utf16Len(inner), inner, text.eq(knd, "keycap") ? "ink" : "accent", 14)
+                kr.folded = folded
+                _ = runs.push(kr)
+              } else {
+                var nextFg = ByteBuf.new(a)
+                pushStr(&mut nextFg, fg)
+                if (eqIgnoreAsciiCase(tName, "span")) {
+                  if let .Some(colIdx) = text.findStr(tag, "color:", 0) {
+                    var cEnd = colIdx + 6
+                    while (cEnd < tag.len && tag[cEnd] != ';' && tag[cEnd] != '"' && tag[cEnd] != '\'') cEnd += 1
+                    var norm = normalizeHexColor(a, tag[colIdx + 6..cEnd])
+                    if (norm.len() > 0) { nextFg.clear()
+                      pushStr(&mut nextFg, norm.asStr()) }
+                  }
+                }
+                const nextDeco: str = eqIgnoreAsciiCase(tName, "u") ? "u" : (eqIgnoreAsciiCase(tName, "sup") ? "sup" : (eqIgnoreAsciiCase(tName, "sub") ? "sub" : deco))
+                parseInline(
+                  a, runs, inner, size, baseTone,
+                  bold || eqIgnoreAsciiCase(tName, "b") || eqIgnoreAsciiCase(tName, "strong"),
+                  italic || eqIgnoreAsciiCase(tName, "i") || eqIgnoreAsciiCase(tName, "em"),
+                  strike || eqIgnoreAsciiCase(tName, "del") || eqIgnoreAsciiCase(tName, "s"),
+                  marked || eqIgnoreAsciiCase(tName, "mark"),
+                  nextFg.asStr(), nextDeco, folded, depth + 1
+                )
+              }
+              var h2 = makeRun(a, "hide", utf16Len(closeTag.asStr()), "", "muted", size)
+                h2.folded = folded
+                _ = runs.push(h2)
+              i = cPos + closeTag.len()
+              plainStart = i
+              handled = true
+            }
+          }
+        }
+      }
+    }
+
+    // Autolinks http:// or https://
+    if (!handled && c == 'h' && (text.startsWith(s[i..], "https://") || text.startsWith(s[i..], "http://"))) {
+      var uEnd = i
+      while (uEnd < s.len && !isAsciiSpace(s[uEnd]) && s[uEnd] != '<' && s[uEnd] != '>' && s[uEnd] != '"') uEnd += 1
+      while (uEnd > i && (s[uEnd - 1] == '.' || s[uEnd - 1] == ',' || s[uEnd - 1] == ')' || s[uEnd - 1] == ';')) uEnd -= 1
+      if (uEnd > i + 8) {
+        if (i > plainStart) {
+          var pr = makeRun(a, "text", utf16Len(s[plainStart..i]), s[plainStart..i], baseTone, size)
+          pr.bold = bold
+            pr.italic = italic
+            pr.strike = strike
+            pr.marked = marked
+            pr.folded = folded
+          _ = runs.push(pr)
+        }
+        const url = s[i..uEnd]
+        var lr = makeRun(a, "link", utf16Len(url), url, "accent", size)
+        pushStr(&mut lr.arg, url)
+        pushStr(&mut lr.decoration, "u")
+        lr.folded = folded
+        _ = runs.push(lr)
+        i = uEnd
+        plainStart = i
+        handled = true
+      }
+    }
+
+    if (!handled) i += 1
+  }
+
+  if (plainStart < s.len) {
+    var pr = makeRun(a, "text", utf16Len(s[plainStart..]), s[plainStart..], baseTone, size)
+    pr.bold = bold
+      pr.italic = italic
+      pr.strike = strike
+      pr.marked = marked
+      pr.folded = folded
+    if (fg.len > 0) pushStr(&mut pr.foreground, fg)
+    if (deco.len > 0) pushStr(&mut pr.decoration, deco)
+    _ = runs.push(pr)
+  }
+}
+
+fn isThematicBreak(line: str) -> bool {
+  const t = trim(line)
+  if (t.len < 3) return false
+  const ch = t[0]
+  if (ch != '-' && ch != '*' && ch != '_') return false
+  var count: usize = 0
+  for (var i: usize = 0; i < t.len; i++) {
+    if (t[i] == ch) count += 1
+    else if (t[i] != ' ' && t[i] != '\t') return false
+  }
+  return count >= 3
+}
+
+fn alertMeta(kind: str, toneOut: &mut ByteBuf, symbolOut: &mut ByteBuf, labelOut: &mut ByteBuf) -> bool {
+  if (eqIgnoreAsciiCase(kind, "NOTE")) {
+    pushStr(toneOut, "blue")
+      pushStr(symbolOut, "info.circle")
+      pushStr(labelOut, "Note")
+      return true
+  }
+  if (eqIgnoreAsciiCase(kind, "TIP")) {
+    pushStr(toneOut, "green")
+      pushStr(symbolOut, "lightbulb")
+      pushStr(labelOut, "Tip")
+      return true
+  }
+  if (eqIgnoreAsciiCase(kind, "IMPORTANT")) {
+    pushStr(toneOut, "violet")
+      pushStr(symbolOut, "exclamationmark.bubble")
+      pushStr(labelOut, "Important")
+      return true
+  }
+  if (eqIgnoreAsciiCase(kind, "WARNING")) {
+    pushStr(toneOut, "gold")
+      pushStr(symbolOut, "exclamationmark.triangle")
+      pushStr(labelOut, "Warning")
+      return true
+  }
+  if (eqIgnoreAsciiCase(kind, "CAUTION")) {
+    pushStr(toneOut, "accent")
+      pushStr(symbolOut, "exclamationmark.octagon")
+      pushStr(labelOut, "Caution")
+      return true
+  }
+  return false
+}
+
+/// Parse full Markdown source into a typed `Page` with headings, tables, footnotes, cards, math & diagrams.
+pub fn parsePage(a: AllocRef, src: str, generation: u64, editingProperties: bool) -> Page {
+  var runs = Vec<Run>.new(a)
+  var headings = Vec<Heading>.new(a)
+  var tables = Vec<TableLines>.new(a)
+  var footnotes = Vec<FootnoteDef>.new(a)
+  var cards = Vec<BlockCard>.new(a)
+
+  // Pre-split lines
+  var lineStarts = Vec<usize>.new(a)
+  var lineEnds = Vec<usize>.new(a)
+  var scanPos: usize = 0
+  while (scanPos <= src.len) {
+    const nl = match text.findByte(src, '\n', scanPos) { .Some(at) => at, .None => src.len }
+    _ = lineStarts.push(scanPos)
+    _ = lineEnds.push(nl)
+    if (nl >= src.len) break
+    scanPos = nl + 1
+  }
+  const ls = lineStarts.asSlice()
+  const le = lineEnds.asSlice()
+  const nLines = lineStarts.len()
+
+  var lineIdx: usize = 0
+  var utf16Cursor: u64 = 0
+  var inQuote = false
+  var quoteCardIdx: usize = 0
+  var detailsFolded = false
+  var detailsFoldDepth: usize = 0
+  var inComment = false
+
+  // 1. YAML Frontmatter
+  const fm = findFrontMatter(src, editingProperties)
+  if (fm.found) {
+    const fmSrc = src[..fm.after]
+    const fmUnits = utf16Len(fmSrc)
+    const yamlBody = src[fm.start..fm.end]
+    var pr = makeRun(a, "properties", 0, "Properties", "muted", 15)
+    pr.bold = true
+    _ = runs.push(pr)
+    var er = makeRun(a, "editProperties", 0, editingProperties ? "Done" : "Edit YAML", "accent", 13)
+    _ = runs.push(er)
+    if (editingProperties) {
+      var yr = makeRun(a, "yaml", fmUnits, yamlBody, "ink", 14)
+      _ = runs.push(yr)
+    } else {
+      var hr = makeRun(a, "hide", fmUnits, "", "muted", 14)
+      _ = runs.push(hr)
+      var propRows = parseProperties(a, yamlBody)
+      const psl = propRows.asSlice()
+      for (var p: usize = 0; p < psl.len; p++) {
+        var kr = makeRun(a, "propertyKey", 0, psl[p].key.asStr(), "muted", 14)
+        pushU64(&mut kr.arg, psl[p].depth)
+        _ = runs.push(kr)
+        var vr = makeRun(a, "propertyValue", 0, psl[p].value.asStr(), "ink", 14)
+        pushU64(&mut vr.arg, psl[p].depth)
+        _ = runs.push(vr)
+      }
+    }
+    var pend = makeRun(a, "propertyEnd", 0, "", "muted", 14)
+    _ = runs.push(pend)
+    lineIdx = fm.lines
+    utf16Cursor += fmUnits
+  }
+
+  // 2. Main block loop
+  while (lineIdx < nLines) {
+    const lineStart = ls[lineIdx]
+    const lineEnd = le[lineIdx]
+    const hasNl = lineEnd < src.len
+    const line = src[lineStart..lineEnd]
+    const linePlusNlUnits = utf16Len(src[lineStart..(hasNl ? lineEnd + 1 : lineEnd)])
+    const trimmed = trim(line)
+
+    // Close active quote card if line is no longer quoted
+    if (inQuote && (trimmed.len == 0 || trimmed[0] != '>')) {
+      inQuote = false
+      if (quoteCardIdx < cards.len()) {
+        cards.asMutSlice()[quoteCardIdx].end = runs.len()
+      }
+      _ = runs.push(makeRun(a, "quoteEnd", 0, "", "muted", 16))
+    }
+
+    // Multi-line HTML comment continuation
+    if (inComment) {
+      if let .Some(_) = text.findStr(line, "-->", 0) { inComment = false }
+      _ = runs.push(makeRun(a, "comment", linePlusNlUnits, "", "muted", 16))
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+    if (text.startsWith(trimmed, "<!--")) {
+      match text.findStr(trimmed, "-->", 4) {
+        .Some(_) => {},
+        .None => { inComment = true },
+      }
+      _ = runs.push(makeRun(a, "comment", linePlusNlUnits, "", "muted", 16))
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+
+    // Blank line
+    if (trimmed.len == 0) {
+      var br = makeRun(a, "break", linePlusNlUnits, "\n", "ink", 10)
+      br.folded = detailsFolded
+      _ = runs.push(br)
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+
+    // <details> / </details> (handles <summary> on same line or next line, and nested folds)
+    if (text.startsWith(trimmed, "<details")) {
+      const isOpen = match text.findStr(trimmed, "open", 8) { .Some(_) => true, .None => false }
+      var summaryText: str = "Details"
+      var consumedUnits = linePlusNlUnits
+      var advanceLines: usize = 1
+      if let .Some(s1) = text.findStr(trimmed, "<summary>", 0) {
+        if let .Some(s2) = text.findStr(trimmed, "</summary>", s1 + 9) {
+          summaryText = trim(trimmed[s1 + 9..s2])
+        }
+      } else if (lineIdx + 1 < nLines) {
+        const nextLine = trim(src[ls[lineIdx + 1]..le[lineIdx + 1]])
+        if let .Some(s1) = text.findStr(nextLine, "<summary>", 0) {
+          if let .Some(s2) = text.findStr(nextLine, "</summary>", s1 + 9) {
+            summaryText = trim(nextLine[s1 + 9..s2])
+            const nextHasNl = le[lineIdx + 1] < src.len && src[le[lineIdx + 1]] == '\n'
+            consumedUnits += utf16Len(src[ls[lineIdx + 1]..le[lineIdx + 1]]) + (nextHasNl ? 1u64 : 0u64)
+            advanceLines = 2
+          }
+        }
+      }
+      var dr = makeRun(a, "details", consumedUnits, summaryText, "ink", 16)
+      pushStr(&mut dr.arg, isOpen ? "open" : "")
+      dr.bold = true
+      dr.folded = detailsFolded
+      _ = runs.push(dr)
+      if (detailsFolded || !isOpen) {
+        detailsFolded = true
+        detailsFoldDepth += 1
+      }
+      utf16Cursor += consumedUnits
+      lineIdx += advanceLines
+      continue
+    }
+    if (text.startsWith(trimmed, "</details>")) {
+      if (detailsFoldDepth > 0) {
+        detailsFoldDepth -= 1
+        if (detailsFoldDepth == 0) detailsFolded = false
+      }
+      _ = runs.push(makeRun(a, "detailsEnd", linePlusNlUnits, "", "muted", 16))
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+
+    // Display math block $$
+    if (text.startsWith(trimmed, "$$")) {
+      if (trimmed.len > 4 && text.endsWith(trimmed, "$$")) {
+        const expr = trim(trimmed[2..trimmed.len - 2])
+        var svgBuf = renderMathSvg(a, expr, true)
+        var eqr = makeRun(a, svgBuf.len() > 0 ? "equation" : "text", linePlusNlUnits, expr, "ink", 20)
+        eqr.rendered = svgBuf
+        eqr.folded = detailsFolded
+        _ = runs.push(eqr)
+        utf16Cursor += linePlusNlUnits
+        lineIdx += 1
+        continue
+      }
+      // Multi-line $$ ... $$
+      var endL = lineIdx + 1
+      var body = ByteBuf.new(a)
+      while (endL < nLines) {
+        const el = trim(src[ls[endL]..le[endL]])
+        if (text.eq(el, "$$")) break
+        if (body.len() > 0) pushByte(&mut body, '\n')
+        pushStr(&mut body, src[ls[endL]..le[endL]])
+        endL += 1
+      }
+      const closeEnd = (endL < nLines) ? (le[endL] < src.len ? le[endL] + 1 : le[endL]) : src.len
+      const totalUnits = utf16Len(src[lineStart..closeEnd])
+      var svgBuf = renderMathSvg(a, body.asStr(), true)
+      var eqr = makeRun(a, svgBuf.len() > 0 ? "equation" : "code", totalUnits, body.asStr(), "ink", 20)
+      eqr.rendered = svgBuf
+      eqr.folded = detailsFolded
+      _ = runs.push(eqr)
+      utf16Cursor += totalUnits
+      lineIdx = (endL < nLines) ? endL + 1 : nLines
+      continue
+    }
+
+    // Fenced code block ``` or ~~~
+    if (text.startsWith(trimmed, "```") || text.startsWith(trimmed, "~~~")) {
+      const fCh = trimmed[0]
+      var fLen: usize = 0
+      while (fLen < trimmed.len && trimmed[fLen] == fCh) fLen += 1
+      const infoRest = trim(trimmed[fLen..])
+      var langEnd: usize = 0
+      while (langEnd < infoRest.len && !isAsciiSpace(infoRest[langEnd])) langEnd += 1
+      const lang: str = (langEnd > 0) ? infoRest[..langEnd] : "text"
+      const fenceStartUtf16 = utf16Cursor
+      const cardFirst = runs.len()
+      var lr = makeRun(a, "language", linePlusNlUnits, lang, "muted", 13)
+      pushStr(&mut lr.arg, lang)
+      lr.folded = detailsFolded
+      _ = runs.push(lr)
+      utf16Cursor += linePlusNlUnits
+
+      var endL = lineIdx + 1
+      var codeBody = ByteBuf.new(a)
+      var bodyStartByte = (endL < nLines) ? ls[endL] : src.len
+      while (endL < nLines) {
+        const el = trim(src[ls[endL]..le[endL]])
+        var closeCount: usize = 0
+        while (closeCount < el.len && el[closeCount] == fCh) closeCount += 1
+        if (closeCount >= fLen && closeCount == el.len) break
+        if (codeBody.len() > 0) pushByte(&mut codeBody, '\n')
+        pushStr(&mut codeBody, src[ls[endL]..le[endL]])
+        endL += 1
+      }
+      const bodyEndByte = (endL < nLines) ? ls[endL] : src.len
+      const bodyUnits = utf16Len(src[bodyStartByte..bodyEndByte])
+      const isMermaid = eqIgnoreAsciiCase(lang, "mermaid") || eqIgnoreAsciiCase(lang, "mmd")
+      var svgBuf = isMermaid ? renderDiagramSvg(a, codeBody.asStr()) : ByteBuf.new(a)
+      const isDiagram = svgBuf.len() > 0
+      var cr = makeRun(a, isDiagram ? "diagram" : "code", bodyUnits, codeBody.asStr(), "ink", 14)
+      pushStr(&mut cr.arg, lang)
+      cr.rendered = svgBuf
+      cr.folded = detailsFolded
+      _ = runs.push(cr)
+      utf16Cursor += bodyUnits
+
+      if (endL < nLines) {
+        const closeUnits = utf16Len(src[ls[endL]..(le[endL] < src.len ? le[endL] + 1 : le[endL])])
+        var hr = makeRun(a, "hide", closeUnits, "", "muted", 13)
+        hr.folded = detailsFolded
+        _ = runs.push(hr)
+        utf16Cursor += closeUnits
+        lineIdx = endL + 1
+      } else {
+        lineIdx = nLines
+      }
+      var lbuf = ByteBuf.new(a)
+        pushStr(&mut lbuf, lang)
+      var sbuf = ByteBuf.new(a)
+        pushStr(&mut sbuf, codeBody.asStr())
+      _ = cards.push(BlockCard {
+        .first = cardFirst,
+        .end = runs.len(),
+        .symbol = ByteBuf.new(a),
+        .alert = ByteBuf.new(a),
+        .tone = ByteBuf.new(a),
+        .code = true,
+        .diagram = isDiagram,
+        .lang = lbuf,
+        .fenceStartUtf16 = fenceStartUtf16,
+        .sourceText = sbuf,
+      })
+      continue
+    }
+
+    // Footnote definition [^id]: body
+    if (text.startsWith(trimmed, "[^")) {
+      if let .Some(closeBr) = text.findStr(trimmed, "]:", 2) {
+        const fid = trimmed[2..closeBr]
+        const fbody = trim(trimmed[closeBr + 2..])
+        var idb = ByteBuf.new(a)
+          pushStr(&mut idb, fid)
+        var bb = ByteBuf.new(a)
+          pushStr(&mut bb, fbody)
+        _ = footnotes.push(FootnoteDef { .id = idb, .body = bb })
+        var dr = makeRun(a, "definition", linePlusNlUnits, fbody, "muted", 14)
+        pushStr(&mut dr.arg, fid)
+        dr.folded = detailsFolded
+        _ = runs.push(dr)
+        utf16Cursor += linePlusNlUnits
+        lineIdx += 1
+        continue
+      }
+    }
+
+    // ATX Heading #..######
+    if (trimmed[0] == '#') {
+      var level: u64 = 0
+      while (@cast<usize>(level) < trimmed.len && trimmed[@cast<usize>(level)] == '#' && level < 6) level += 1
+      if (@cast<usize>(level) < trimmed.len && trimmed[@cast<usize>(level)] == ' ') {
+        const title = trim(trimmed[@cast<usize>(level) + 1..])
+        const hSize: u64 = (level == 1) ? 33u64 : (level == 2 ? 24u64 : (level == 3 ? 20u64 : 17u64))
+        var hb = ByteBuf.new(a)
+          pushStr(&mut hb, title)
+        _ = headings.push(Heading { .level = level, .line = @cast<u64>(lineIdx + 1), .title = hb })
+        const prefixBytes = @cast<usize>(level) + 1
+        var hr = makeRun(a, "hide", utf16Len(trimmed[..prefixBytes]), "", "muted", hSize)
+        hr.folded = detailsFolded
+        _ = runs.push(hr)
+        parseInline(a, &mut runs, title, hSize, "ink", true, false, false, false, "", "", detailsFolded, 0)
+        if (hasNl) {
+          var nlR = makeRun(a, "break", 1, "\n", "ink", hSize)
+            nlR.folded = detailsFolded
+            _ = runs.push(nlR)
+        }
+        utf16Cursor += linePlusNlUnits
+        lineIdx += 1
+        continue
+      }
+    }
+
+    // Thematic break --- / *** / ___
+    if (isThematicBreak(line)) {
+      var rr = makeRun(a, "rule", linePlusNlUnits, "", "line", 16)
+      rr.folded = detailsFolded
+      _ = runs.push(rr)
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+
+    // GFM Pipe Table (header + delimiter row)
+    if (lineIdx + 1 < nLines) {
+      var headerCells = splitPipeCells(a, line)
+      if (headerCells.len() > 0) {
+        var aligns = parseDelimiterRow(a, src[ls[lineIdx + 1]..le[lineIdx + 1]], headerCells.len())
+        if (aligns.len() > 0) {
+          const tableFirstLine = lineIdx + 1
+          var tr = makeRun(a, "table", 0, "", "ink", 16)
+          pushStr(&mut tr.arg, aligns.asStr())
+          tr.folded = detailsFolded
+          _ = runs.push(tr)
+
+          // Header row
+          var rr0 = makeRun(a, "row", 0, "header", "ink", 15)
+            rr0.folded = detailsFolded
+            _ = runs.push(rr0)
+          const hsl = headerCells.asSlice()
+          for (var c: usize = 0; c < hsl.len; c++) {
+            const cellText = line[hsl[c].start..hsl[c].end]
+            var cr = makeRun(a, "cell", 0, cellText, "ink", 15)
+            cr.bold = true
+            pushStr(&mut cr.arg, alignName(aligns.asBytes()[c]))
+            cr.folded = detailsFolded
+            _ = runs.push(cr)
+          }
+          // Account for header + delimiter UTF-16 length
+          const delimEnd = le[lineIdx + 1]
+          const hdrDelimUnits = utf16Len(src[lineStart..(delimEnd < src.len ? delimEnd + 1 : delimEnd)])
+          var hr = makeRun(a, "hide", hdrDelimUnits, "", "muted", 14)
+            hr.folded = detailsFolded
+            _ = runs.push(hr)
+          utf16Cursor += hdrDelimUnits
+          lineIdx += 2
+
+          var rowIdx: u64 = 1
+          while (lineIdx < nLines) {
+            const rLine = src[ls[lineIdx]..le[lineIdx]]
+            var rc = splitPipeCells(a, rLine)
+            if (rc.len() == 0) break
+            var rrun = makeRun(a, "row", 0, (rowIdx % 2 == 1) ? "odd" : "even", "ink", 15)
+            rrun.folded = detailsFolded
+            _ = runs.push(rrun)
+            const rsl = rc.asSlice()
+            for (var c: usize = 0; c < aligns.len(); c++) {
+              const cellText: str = (c < rsl.len) ? rLine[rsl[c].start..rsl[c].end] : ""
+              var cr = makeRun(a, "cell", 0, cellText, "ink", 15)
+              pushStr(&mut cr.arg, alignName(aligns.asBytes()[c]))
+              cr.folded = detailsFolded
+              _ = runs.push(cr)
+            }
+            const rEnd = le[lineIdx]
+            const rUnits = utf16Len(src[ls[lineIdx]..(rEnd < src.len ? rEnd + 1 : rEnd)])
+            var rHide = makeRun(a, "hide", rUnits, "", "muted", 14)
+              rHide.folded = detailsFolded
+              _ = runs.push(rHide)
+            utf16Cursor += rUnits
+            lineIdx += 1
+            rowIdx += 1
+          }
+          _ = tables.push(TableLines { .first = @cast<u64>(tableFirstLine), .last = @cast<u64>(lineIdx) })
+          continue
+        }
+      }
+    }
+
+    // Blockquote & GitHub Callout Alert (> [!NOTE])
+    if (trimmed[0] == '>') {
+      var body = trimmed[1..]
+      if (body.len > 0 && body[0] == ' ') body = body[1..]
+      if (!inQuote) {
+        inQuote = true
+        quoteCardIdx = cards.len()
+        var toneB = ByteBuf.new(a)
+        var symB = ByteBuf.new(a)
+        var labB = ByteBuf.new(a)
+        if (text.startsWith(body, "[!") && body.len > 3) {
+          if let .Some(cb) = text.findByte(body, ']', 2) {
+            const alertKey = body[2..cb]
+            if (alertMeta(alertKey, &mut toneB, &mut symB, &mut labB)) {
+              var ar = makeRun(a, "alert", linePlusNlUnits, labB.asStr(), toneB.asStr(), 15)
+              pushStr(&mut ar.arg, alertKey)
+              ar.bold = true
+              ar.folded = detailsFolded
+              _ = runs.push(ar)
+              var alCopy = ByteBuf.new(a)
+                pushStr(&mut alCopy, labB.asStr())
+              _ = cards.push(BlockCard {
+                .first = runs.len() - 1, .end = runs.len(),
+                .symbol = symB, .alert = alCopy, .tone = toneB,
+                .code = false, .diagram = false, .lang = ByteBuf.new(a),
+                .fenceStartUtf16 = utf16Cursor, .sourceText = ByteBuf.new(a),
+              })
+              utf16Cursor += linePlusNlUnits
+              lineIdx += 1
+              continue
+            }
+          }
+        }
+        var tq = ByteBuf.new(a)
+          pushStr(&mut tq, "muted")
+        _ = cards.push(BlockCard {
+          .first = runs.len(), .end = runs.len(),
+          .symbol = ByteBuf.new(a), .alert = ByteBuf.new(a), .tone = tq,
+          .code = false, .diagram = false, .lang = ByteBuf.new(a),
+          .fenceStartUtf16 = utf16Cursor, .sourceText = ByteBuf.new(a),
+        })
+      }
+      var qr = makeRun(a, "quote", utf16Len(line) - utf16Len(body), "", "muted", 16)
+      qr.folded = detailsFolded
+      _ = runs.push(qr)
+      parseInline(a, &mut runs, body, 16, "ink", false, false, false, false, "", "", detailsFolded, 0)
+      if (hasNl) {
+        var nlR = makeRun(a, "break", 1, "\n", "ink", 16)
+          nlR.folded = detailsFolded
+          _ = runs.push(nlR)
+      }
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+
+    // Task list item: - [ ] / - [x] / * [ ] / + [ ]
+    var indent: usize = 0
+    while (indent < line.len && (line[indent] == ' ' || line[indent] == '\t')) indent += 1
+    const afterIndent = line[indent..]
+    if (afterIndent.len >= 6 && (afterIndent[0] == '-' || afterIndent[0] == '*' || afterIndent[0] == '+') &&
+        afterIndent[1] == ' ' && afterIndent[2] == '[' &&
+        (afterIndent[3] == ' ' || afterIndent[3] == 'x' || afterIndent[3] == 'X') &&
+        afterIndent[4] == ']' && afterIndent[5] == ' ') {
+      const done = afterIndent[3] != ' '
+      const body = afterIndent[6..]
+      var tr = makeRun(a, "task", utf16Len(line[..indent + 6]), done ? "☑  " : "☐  ", done ? "accent" : "muted", 16)
+      pushStr(&mut tr.arg, done ? "yes" : "no")
+      // Store checkbox char UTF-16 offset in sourceTone field for click toggle
+      tr.sourceTone.clear()
+      pushU64(&mut tr.sourceTone, utf16Cursor + utf16Len(line[..indent + 3]))
+      tr.folded = detailsFolded
+      _ = runs.push(tr)
+      parseInline(a, &mut runs, body, 16, done ? "muted" : "ink", false, false, done, false, "", "", detailsFolded, 0)
+      if (hasNl) {
+        var nlR = makeRun(a, "break", 1, "\n", "ink", 16)
+          nlR.folded = detailsFolded
+          _ = runs.push(nlR)
+      }
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+
+    // Unordered bullet list: - / * / +
+    if (afterIndent.len >= 2 && (afterIndent[0] == '-' || afterIndent[0] == '*' || afterIndent[0] == '+') && afterIndent[1] == ' ') {
+      const body = afterIndent[2..]
+      var br = makeRun(a, "bullet", utf16Len(line[..indent + 2]), "•  ", "accent", 16)
+      pushU64(&mut br.arg, @cast<u64>(indent / 2))
+      br.folded = detailsFolded
+      _ = runs.push(br)
+      parseInline(a, &mut runs, body, 16, "ink", false, false, false, false, "", "", detailsFolded, 0)
+      if (hasNl) {
+        var nlR = makeRun(a, "break", 1, "\n", "ink", 16)
+          nlR.folded = detailsFolded
+          _ = runs.push(nlR)
+      }
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+
+    // Ordered list: 1. / 1)
+    var dEnd: usize = 0
+    while (dEnd < afterIndent.len && dEnd < 9 && isAsciiDigit(afterIndent[dEnd])) dEnd += 1
+    if (dEnd > 0 && dEnd + 1 < afterIndent.len && (afterIndent[dEnd] == '.' || afterIndent[dEnd] == ')') && afterIndent[dEnd + 1] == ' ') {
+      const prefix = afterIndent[..dEnd + 2]
+      const body = afterIndent[dEnd + 2..]
+      var br = makeRun(a, "bullet", utf16Len(line[..indent + dEnd + 2]), prefix, "muted", 16)
+      pushU64(&mut br.arg, @cast<u64>(indent / 2))
+      br.folded = detailsFolded
+      _ = runs.push(br)
+      parseInline(a, &mut runs, body, 16, "ink", false, false, false, false, "", "", detailsFolded, 0)
+      if (hasNl) {
+        var nlR = makeRun(a, "break", 1, "\n", "ink", 16)
+          nlR.folded = detailsFolded
+          _ = runs.push(nlR)
+      }
+      utf16Cursor += linePlusNlUnits
+      lineIdx += 1
+      continue
+    }
+
+    // Ordinary paragraph line
+    parseInline(a, &mut runs, line, 16, "ink", false, false, false, false, "", "", detailsFolded, 0)
+    if (hasNl) {
+      var nlR = makeRun(a, "break", 1, "\n", "ink", 16)
+        nlR.folded = detailsFolded
+        _ = runs.push(nlR)
+    }
+    utf16Cursor += linePlusNlUnits
+    lineIdx += 1
+  }
+
+  if (inQuote && quoteCardIdx < cards.len()) {
+    cards.asMutSlice()[quoteCardIdx].end = runs.len()
+    _ = runs.push(makeRun(a, "quoteEnd", 0, "", "muted", 16))
+  }
+
+  return Page {
+    .generation = generation,
+    .runs = runs,
+    .headings = headings,
+    .tables = tables,
+    .footnotes = footnotes,
+    .cards = cards,
+    .editingProperties = editingProperties,
+    .lengthUtf16 = utf16Len(src),
+  }
+}
+
+/// Serialize `Page` into compact JSON for the macOS TextKit renderer.
+pub fn pageToJson(a: AllocRef, page: &Page) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  pushStr(&mut out, "{\"generation\":")
+  pushU64(&mut out, page.generation)
+  pushStr(&mut out, ",\"length\":")
+  pushU64(&mut out, page.lengthUtf16)
+  pushStr(&mut out, ",\"editingProperties\":")
+  pushStr(&mut out, page.editingProperties ? "true" : "false")
+
+  // Headings
+  pushStr(&mut out, ",\"headings\":[")
+  const hsl = page.headings.asSlice()
+  for (var i: usize = 0; i < hsl.len; i++) {
+    if (i > 0) pushByte(&mut out, ',')
+    pushStr(&mut out, "{\"level\":")
+    pushU64(&mut out, hsl[i].level)
+    pushStr(&mut out, ",\"line\":")
+    pushU64(&mut out, hsl[i].line)
+    pushStr(&mut out, ",\"title\":")
+    pushJsonEscaped(&mut out, hsl[i].title.asStr())
+    pushByte(&mut out, '}')
+  }
+  pushByte(&mut out, ']')
+
+  // Footnotes map
+  pushStr(&mut out, ",\"notes\":{")
+  const fsl = page.footnotes.asSlice()
+  for (var i: usize = 0; i < fsl.len; i++) {
+    if (i > 0) pushByte(&mut out, ',')
+    pushJsonEscaped(&mut out, fsl[i].id.asStr())
+    pushByte(&mut out, ':')
+    pushJsonEscaped(&mut out, fsl[i].body.asStr())
+  }
+  pushByte(&mut out, '}')
+
+  // Cards
+  pushStr(&mut out, ",\"cards\":[")
+  const csl = page.cards.asSlice()
+  for (var i: usize = 0; i < csl.len; i++) {
+    if (i > 0) pushByte(&mut out, ',')
+    pushStr(&mut out, "{\"first\":")
+    pushU64(&mut out, @cast<u64>(csl[i].first))
+    pushStr(&mut out, ",\"end\":")
+    pushU64(&mut out, @cast<u64>(csl[i].end))
+    pushStr(&mut out, ",\"symbol\":")
+    pushJsonEscaped(&mut out, csl[i].symbol.asStr())
+    pushStr(&mut out, ",\"alert\":")
+    pushJsonEscaped(&mut out, csl[i].alert.asStr())
+    pushStr(&mut out, ",\"tone\":")
+    pushJsonEscaped(&mut out, csl[i].tone.asStr())
+    pushStr(&mut out, ",\"code\":")
+    pushStr(&mut out, csl[i].code ? "true" : "false")
+    pushStr(&mut out, ",\"diagram\":")
+    pushStr(&mut out, csl[i].diagram ? "true" : "false")
+    pushStr(&mut out, ",\"lang\":")
+    pushJsonEscaped(&mut out, csl[i].lang.asStr())
+    pushStr(&mut out, ",\"fence\":")
+    pushU64(&mut out, csl[i].fenceStartUtf16)
+    pushStr(&mut out, ",\"source\":")
+    pushJsonEscaped(&mut out, csl[i].sourceText.asStr())
+    pushByte(&mut out, '}')
+  }
+  pushByte(&mut out, ']')
+
+  // Runs
+  pushStr(&mut out, ",\"runs\":[")
+  const rsl = page.runs.asSlice()
+  for (var i: usize = 0; i < rsl.len; i++) {
+    if (i > 0) pushByte(&mut out, ',')
+    const r = &rsl[i]
+    pushStr(&mut out, "{\"n\":")
+    pushU64(&mut out, r.n)
+    pushStr(&mut out, ",\"kind\":")
+    pushJsonEscaped(&mut out, r.kind.asStr())
+    pushStr(&mut out, ",\"text\":")
+    pushJsonEscaped(&mut out, r.text.asStr())
+    if (r.arg.len() > 0) {
+      pushStr(&mut out, ",\"arg\":")
+      pushJsonEscaped(&mut out, r.arg.asStr())
+    }
+    if (r.rendered.len() > 0) {
+      pushStr(&mut out, ",\"rendered\":")
+      pushJsonEscaped(&mut out, r.rendered.asStr())
+    }
+    if (r.foreground.len() > 0) {
+      pushStr(&mut out, ",\"fg\":")
+      pushJsonEscaped(&mut out, r.foreground.asStr())
+    }
+    if (r.decoration.len() > 0) {
+      pushStr(&mut out, ",\"deco\":")
+      pushJsonEscaped(&mut out, r.decoration.asStr())
+    }
+    pushStr(&mut out, ",\"tone\":")
+    pushJsonEscaped(&mut out, r.tone.asStr())
+    pushStr(&mut out, ",\"size\":")
+    pushU64(&mut out, r.size)
+    if (r.bold) pushStr(&mut out, ",\"bold\":true")
+    if (r.italic) pushStr(&mut out, ",\"italic\":true")
+    if (r.strike) pushStr(&mut out, ",\"strike\":true")
+    if (r.marked) pushStr(&mut out, ",\"marked\":true")
+    if (r.folded) pushStr(&mut out, ",\"folded\":true")
+    if (text.eq(r.kind.asStr(), "task")) {
+      pushStr(&mut out, ",\"taskOffset\":")
+      pushJsonEscaped(&mut out, r.sourceTone.asStr())
+    }
+    pushByte(&mut out, '}')
+  }
+  pushStr(&mut out, "]}")
+  return out
+}

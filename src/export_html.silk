@@ -1,0 +1,334 @@
+// Self-contained HTML5 exporter using the built-in Light palette (`export_html`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.text
+import strutil { pushStr, pushByte, pushXmlEscaped, sysAlloc }
+import svg { PaletteColors, tintSvg }
+import highlight { highlightCode }
+import markdown { Page, Run, parsePage }
+
+fn lightPaletteColors() -> PaletteColors<'static> {
+  return PaletteColors {
+    .ink = "#26232d",
+    .muted = "#696673",
+    .selected = "#dcfce7",
+    .accent = "#117a4b",
+    .blue = "#2366aa",
+    .green = "#147662",
+    .gold = "#ad5716",
+    .violet = "#8050b5",
+    .paper = "#ffffff",
+    .code = "#f5f4f7",
+    .line = "#e4e1e7",
+    .hover = "#eae7ed",
+  }
+}
+
+fn toneHexLight(tone: str) -> str<'static> {
+  if (text.eq(tone, "violet")) return "#8050b5"
+  if (text.eq(tone, "blue")) return "#2366aa"
+  if (text.eq(tone, "green")) return "#147662"
+  if (text.eq(tone, "gold")) return "#ad5716"
+  if (text.eq(tone, "accent")) return "#117a4b"
+  if (text.eq(tone, "muted")) return "#696673"
+  return "#26232d"
+}
+
+fn isSafeLinkUrl(url: str) -> bool {
+  return text.startsWith(url, "http://") || text.startsWith(url, "https://") ||
+    text.startsWith(url, "mailto:") || text.startsWith(url, "#")
+}
+
+fn pushInlineRun(a: AllocRef, out: &mut ByteBuf, r: &Run, pal: &PaletteColors<'static>, inHeading: bool) {
+  const k = r.kind.asStr()
+  if (text.eq(k, "hide") || text.eq(k, "comment") || text.eq(k, "detailsEnd") || text.eq(k, "quoteEnd")) return
+  if (text.eq(k, "html") && text.eq(r.text.asStr(), "\n")) {
+    pushStr(out, "<br>")
+    return
+  }
+  if ((text.eq(k, "math") || text.eq(k, "equation")) && r.rendered.len() > 0 && text.startsWith(r.rendered.asStr(), "<svg ")) {
+    var tinted = tintSvg(a, r.rendered.asStr(), pal)
+    pushStr(out, tinted.asStr())
+    return
+  }
+  if (text.eq(k, "image")) {
+    const url = r.arg.asStr()
+    if (isSafeLinkUrl(url)) {
+      pushStr(out, "<a href=\"")
+      pushXmlEscaped(out, url)
+      pushStr(out, "\">[")
+      pushXmlEscaped(out, r.text.asStr())
+      pushStr(out, "]</a>")
+    } else {
+      pushByte(out, '[')
+      pushXmlEscaped(out, r.text.asStr())
+      pushByte(out, ']')
+    }
+    return
+  }
+
+  // Open outer-to-inner tags: strong, em, del, mark, span(fg), u, sup/sub, kbd, code, a
+  const emitBold = r.bold && !inHeading
+  if (emitBold) pushStr(out, "<strong>")
+  if (r.italic) pushStr(out, "<em>")
+  if (r.strike) pushStr(out, "<del>")
+  if (r.marked) pushStr(out, "<mark>")
+  if (r.foreground.len() > 0) {
+    pushStr(out, "<span style=\"color:")
+    pushXmlEscaped(out, r.foreground.asStr())
+    pushStr(out, "\">")
+  }
+  const deco = r.decoration.asStr()
+  if (text.eq(deco, "u") && !text.eq(k, "link")) pushStr(out, "<u>")
+  if (text.eq(deco, "sup")) pushStr(out, "<sup>")
+  if (text.eq(deco, "sub")) pushStr(out, "<sub>")
+  if (text.eq(k, "keycap")) pushStr(out, "<kbd>")
+  if (text.eq(k, "inline")) pushStr(out, "<code>")
+  const hasSafeLink = text.eq(k, "link") && isSafeLinkUrl(r.arg.asStr())
+  if (hasSafeLink) {
+    pushStr(out, "<a href=\"")
+    pushXmlEscaped(out, r.arg.asStr())
+    pushStr(out, "\">")
+  }
+
+  pushXmlEscaped(out, r.text.asStr())
+
+  if (hasSafeLink) pushStr(out, "</a>")
+  if (text.eq(k, "inline")) pushStr(out, "</code>")
+  if (text.eq(k, "keycap")) pushStr(out, "</kbd>")
+  if (text.eq(deco, "sub")) pushStr(out, "</sub>")
+  if (text.eq(deco, "sup")) pushStr(out, "</sup>")
+  if (text.eq(deco, "u") && !text.eq(k, "link")) pushStr(out, "</u>")
+  if (r.foreground.len() > 0) pushStr(out, "</span>")
+  if (r.marked) pushStr(out, "</mark>")
+  if (r.strike) pushStr(out, "</del>")
+  if (r.italic) pushStr(out, "</em>")
+  if (emitBold) pushStr(out, "</strong>")
+}
+
+/// Export a Markdown document as a standalone light-themed HTML5 page.
+pub fn exportHtml(a: AllocRef, title: str, markdownSrc: str) -> ByteBuf {
+  var page = parsePage(a, markdownSrc, 0, false)
+  const pal = lightPaletteColors()
+  var out = ByteBuf.new(a)
+
+  pushStr(&mut out, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+  pushStr(&mut out, "<meta name=\"color-scheme\" content=\"only light\">\n<title>")
+  pushXmlEscaped(&mut out, title.len > 0 ? title : "Document")
+  pushStr(&mut out, "</title>\n<style>\n")
+  pushStr(&mut out, "@page{margin:18mm}\n")
+  pushStr(&mut out, "body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;color:#26232d;background:#ffffff;max-width:48rem;margin:2rem auto;padding:0 1.5rem;line-height:1.65}\n")
+  pushStr(&mut out, "h1{font-size:2rem}h2{font-size:1.5rem}h3{font-size:1.25rem}h4{font-size:1.05rem}\n")
+  pushStr(&mut out, "a{color:#117a4b}code{font-family:SF Mono,Menlo,monospace;font-size:.9em;background:#f5f4f7;padding:.15em .35em;border-radius:4px}\n")
+  pushStr(&mut out, "pre{background:#f5f4f7;border:1px solid #e4e1e7;border-radius:10px;padding:1rem;overflow:auto}pre code{background:none;padding:0}\n")
+  pushStr(&mut out, "blockquote{border-left:3px solid #117a4b;margin:1rem 0;padding:.25rem 1rem;background:#fbfafb;border-radius:6px}\n")
+  pushStr(&mut out, "table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #e4e1e7;padding:.5rem .75rem}th{background:#eae7ed}\n")
+  pushStr(&mut out, "kbd{border:1px solid #696673;background:#eae7ed;border-radius:5px;padding:1px 6px;font-size:.85em}\n")
+  pushStr(&mut out, "mark{background:#dcfce7;color:#26232d;padding:0 3px;border-radius:3px}\n")
+  pushStr(&mut out, "dl{background:#f5f4f7;border:1px solid #e4e1e7;border-radius:8px;padding:.75rem 1rem}dt{font-weight:600;color:#696673}dd{margin:0 0 .4rem 0}\n")
+  pushStr(&mut out, "hr{border:none;border-top:1px solid #e4e1e7;margin:1.5rem 0}\n")
+  pushStr(&mut out, "</style>\n</head>\n<body>\n")
+
+  const rsl = page.runs.asSlice()
+  var i: usize = 0
+  var inPara = false
+  var inProps = false
+  var inTable = false
+  var inRow = false
+  var inHeaderRow = false
+  var inQuote = false
+
+  while (i < rsl.len) {
+    const r = &rsl[i]
+    const k = r.kind.asStr()
+    if (r.folded) { i += 1
+      continue }
+
+    if (text.eq(k, "properties")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      pushStr(&mut out, "<dl>\n")
+        inProps = true
+        i += 1
+        continue
+    }
+    if (text.eq(k, "propertyKey")) {
+      pushStr(&mut out, "<dt>")
+        pushXmlEscaped(&mut out, r.text.asStr())
+        pushStr(&mut out, "</dt>")
+      i += 1
+        continue
+    }
+    if (text.eq(k, "propertyValue")) {
+      pushStr(&mut out, "<dd>")
+        pushXmlEscaped(&mut out, r.text.asStr())
+        pushStr(&mut out, "</dd>\n")
+      i += 1
+        continue
+    }
+    if (text.eq(k, "propertyEnd")) {
+      if (inProps) { pushStr(&mut out, "</dl>\n")
+        inProps = false }
+      i += 1
+        continue
+    }
+    if (text.eq(k, "editProperties")) { i += 1
+      continue }
+
+    if (text.eq(k, "table")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      pushStr(&mut out, "<table>\n")
+        inTable = true
+        i += 1
+        continue
+    }
+    if (text.eq(k, "row")) {
+      if (inRow) pushStr(&mut out, "</tr>\n")
+      pushStr(&mut out, "<tr>")
+      inRow = true
+      inHeaderRow = text.eq(r.text.asStr(), "header")
+      i += 1
+        continue
+    }
+    if (text.eq(k, "cell")) {
+      const tag: str = inHeaderRow ? "th" : "td"
+      pushByte(&mut out, '<')
+        pushStr(&mut out, tag)
+      pushStr(&mut out, " style=\"text-align:")
+        pushStr(&mut out, r.arg.asStr())
+        pushStr(&mut out, "\">")
+      pushXmlEscaped(&mut out, r.text.asStr())
+      pushStr(&mut out, "</")
+        pushStr(&mut out, tag)
+        pushByte(&mut out, '>')
+      i += 1
+        continue
+    }
+    if (inTable && !text.eq(k, "hide")) {
+      if (inRow) { pushStr(&mut out, "</tr>\n")
+        inRow = false }
+      pushStr(&mut out, "</table>\n")
+        inTable = false
+    }
+
+    if (text.eq(k, "rule")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      pushStr(&mut out, "<hr>\n")
+        i += 1
+        continue
+    }
+    if (text.eq(k, "language")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      pushStr(&mut out, "<small>")
+        pushXmlEscaped(&mut out, r.text.asStr())
+        pushStr(&mut out, "</small>\n")
+      i += 1
+        continue
+    }
+    if (text.eq(k, "diagram") && r.rendered.len() > 0 && text.startsWith(r.rendered.asStr(), "<svg ")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      var tinted = tintSvg(a, r.rendered.asStr(), &pal)
+      pushStr(&mut out, "<div class=\"diagram\">")
+        pushStr(&mut out, tinted.asStr())
+        pushStr(&mut out, "</div>\n")
+      i += 1
+        continue
+    }
+    if (text.eq(k, "code") || text.eq(k, "diagram")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      const code = r.text.asStr()
+      var spans = highlightCode(a, r.arg.asStr(), code)
+      pushStr(&mut out, "<pre><code>")
+      var cur: usize = 0
+      const ssl = spans.asSlice()
+      for (var s: usize = 0; s < ssl.len; s++) {
+        if (ssl[s].startByte > cur) pushXmlEscaped(&mut out, code[cur..ssl[s].startByte])
+        pushStr(&mut out, "<span style=\"color:")
+        pushStr(&mut out, toneHexLight(ssl[s].tone))
+        pushStr(&mut out, "\">")
+        pushXmlEscaped(&mut out, code[ssl[s].startByte..ssl[s].endByte])
+        pushStr(&mut out, "</span>")
+        cur = ssl[s].endByte
+      }
+      if (cur < code.len) pushXmlEscaped(&mut out, code[cur..])
+      pushStr(&mut out, "</code></pre>\n")
+      i += 1
+        continue
+    }
+    if (text.eq(k, "equation") && r.rendered.len() > 0) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      var tinted = tintSvg(a, r.rendered.asStr(), &pal)
+      pushStr(&mut out, "<div style=\"text-align:center;margin:1rem 0\">")
+        pushStr(&mut out, tinted.asStr())
+        pushStr(&mut out, "</div>\n")
+      i += 1
+        continue
+    }
+    if (text.eq(k, "alert") || text.eq(k, "quote")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      if (!inQuote) { pushStr(&mut out, "<blockquote>\n")
+        inQuote = true }
+      if (text.eq(k, "alert")) {
+        pushStr(&mut out, "<p><strong>")
+          pushXmlEscaped(&mut out, r.text.asStr())
+          pushStr(&mut out, "</strong></p>\n")
+      }
+      i += 1
+        continue
+    }
+    if (text.eq(k, "quoteEnd")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      if (inQuote) { pushStr(&mut out, "</blockquote>\n")
+        inQuote = false }
+      i += 1
+        continue
+    }
+    if (text.eq(k, "break")) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      i += 1
+        continue
+    }
+
+    // Headings based on run size (33->h1, 24->h2, 20->h3, 17->h4)
+    if (r.size == 33 || r.size == 24 || r.size == 20 || r.size == 17) {
+      if (inPara) { pushStr(&mut out, "</p>\n")
+        inPara = false }
+      const hTag: str = (r.size == 33) ? "h1" : (r.size == 24 ? "h2" : (r.size == 20 ? "h3" : "h4"))
+      pushByte(&mut out, '<')
+        pushStr(&mut out, hTag)
+        pushByte(&mut out, '>')
+      while (i < rsl.len && !text.eq(rsl[i].kind.asStr(), "break")) {
+        pushInlineRun(a, &mut out, &rsl[i], &pal, true)
+        i += 1
+      }
+      pushStr(&mut out, "</")
+        pushStr(&mut out, hTag)
+        pushStr(&mut out, ">\n")
+      if (i < rsl.len) i += 1
+      continue
+    }
+
+    if (!text.eq(k, "hide") && !text.eq(k, "comment")) {
+      if (!inPara) { pushStr(&mut out, "<p>")
+        inPara = true }
+      pushInlineRun(a, &mut out, r, &pal, false)
+    }
+    i += 1
+  }
+
+  if (inRow) pushStr(&mut out, "</tr>\n")
+  if (inTable) pushStr(&mut out, "</table>\n")
+  if (inPara) pushStr(&mut out, "</p>\n")
+  if (inQuote) pushStr(&mut out, "</blockquote>\n")
+  pushStr(&mut out, "</body>\n</html>\n")
+  return out
+}

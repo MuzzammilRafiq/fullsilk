@@ -1,0 +1,598 @@
+// Safe HTML-to-Markdown converter for clipboard paste (`paste_html`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import std.text.utf8
+import strutil {
+  isAsciiSpace, isAsciiDigit, isAsciiHex, hexVal, toLowerByte, eqIgnoreAsciiCase,
+  containsIgnoreAsciiCase, trim, pushStr, pushByte, pushU64, sysAlloc
+}
+
+pub const PASTE_HTML_LIMIT: usize = 1048576
+const PASTE_OUTPUT_LIMIT: usize = 2097152
+const MAX_DOM_DEPTH: usize = 32
+const MAX_TAG_BYTES: usize = 16384
+
+fn isDroppedTag(tag: str) -> bool {
+  return eqIgnoreAsciiCase(tag, "head") || eqIgnoreAsciiCase(tag, "title") ||
+    eqIgnoreAsciiCase(tag, "script") || eqIgnoreAsciiCase(tag, "style") ||
+    eqIgnoreAsciiCase(tag, "template") || eqIgnoreAsciiCase(tag, "iframe") ||
+    eqIgnoreAsciiCase(tag, "object") || eqIgnoreAsciiCase(tag, "svg") ||
+    eqIgnoreAsciiCase(tag, "noscript")
+}
+
+fn isVoidTag(tag: str) -> bool {
+  return eqIgnoreAsciiCase(tag, "br") || eqIgnoreAsciiCase(tag, "hr") ||
+    eqIgnoreAsciiCase(tag, "img") || eqIgnoreAsciiCase(tag, "input") ||
+    eqIgnoreAsciiCase(tag, "meta") || eqIgnoreAsciiCase(tag, "link") ||
+    eqIgnoreAsciiCase(tag, "wbr") || eqIgnoreAsciiCase(tag, "col") ||
+    eqIgnoreAsciiCase(tag, "area") || eqIgnoreAsciiCase(tag, "base") ||
+    eqIgnoreAsciiCase(tag, "embed") || eqIgnoreAsciiCase(tag, "source") ||
+    eqIgnoreAsciiCase(tag, "track") || eqIgnoreAsciiCase(tag, "param")
+}
+
+fn decodeEntity(out: &mut ByteBuf, ent: str) -> bool {
+  if (ent.len == 0) return false
+  if (ent[0] == '#') {
+    var cp: u32 = 0
+    if (ent.len >= 2 && (ent[1] == 'x' || ent[1] == 'X')) {
+      if (ent.len < 3) return false
+      for (var i: usize = 2; i < ent.len; i++) {
+        if (!isAsciiHex(ent[i])) return false
+        cp = (cp << 4) | @cast<u32>(hexVal(ent[i]))
+        if (cp > 0x10FFFF) return false
+      }
+    } else {
+      for (var i: usize = 1; i < ent.len; i++) {
+        if (!isAsciiDigit(ent[i])) return false
+        cp = cp * 10u32 + @cast<u32>(ent[i] - '0')
+        if (cp > 0x10FFFF) return false
+      }
+    }
+    if (cp < 32 || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return false
+    _ = utf8.append(out, cp)
+    return true
+  }
+  if (text.eq(ent, "amp")) { pushByte(out, '&')
+    return true }
+  if (text.eq(ent, "lt")) { pushByte(out, '<')
+    return true }
+  if (text.eq(ent, "gt")) { pushByte(out, '>')
+    return true }
+  if (text.eq(ent, "quot")) { pushByte(out, '"')
+    return true }
+  if (text.eq(ent, "apos")) { pushByte(out, '\'')
+    return true }
+  if (text.eq(ent, "nbsp")) { pushByte(out, ' ')
+    return true }
+  if (text.eq(ent, "ndash")) { pushStr(out, "–")
+    return true }
+  if (text.eq(ent, "mdash")) { pushStr(out, "—")
+    return true }
+  if (text.eq(ent, "hellip")) { pushStr(out, "…")
+    return true }
+  if (text.eq(ent, "copy")) { pushStr(out, "©")
+    return true }
+  if (text.eq(ent, "bull")) { pushStr(out, "•")
+    return true }
+  if (text.eq(ent, "lsquo")) { pushStr(out, "‘")
+    return true }
+  if (text.eq(ent, "rsquo")) { pushStr(out, "’")
+    return true }
+  if (text.eq(ent, "ldquo")) { pushStr(out, "“")
+    return true }
+  if (text.eq(ent, "rdquo")) { pushStr(out, "”")
+    return true }
+  return false
+}
+
+fn pushDecodedText(out: &mut ByteBuf, s: str, raw: bool, inTable: bool) {
+  var i: usize = 0
+  var prevSpace = false
+  while (i < s.len) {
+    if (out.len() >= PASTE_OUTPUT_LIMIT) return
+    var chBuf = ByteBuf.new(sysAlloc())
+    if (s[i] == '&') {
+      if let .Some(semi) = text.findByte(s, ';', i + 1) {
+        if (semi - i <= 16 && decodeEntity(&mut chBuf, s[i + 1..semi])) {
+          i = semi + 1
+        } else {
+          pushByte(&mut chBuf, '&')
+          i += 1
+        }
+      } else {
+        pushByte(&mut chBuf, '&')
+        i += 1
+      }
+    } else {
+      pushByte(&mut chBuf, s[i])
+      i += 1
+    }
+    const piece = chBuf.asStr()
+    for (var k: usize = 0; k < piece.len; k++) {
+      const c = piece[k]
+      if (raw) {
+        pushByte(out, c)
+      } else if (isAsciiSpace(c)) {
+        if (!prevSpace) {
+          pushByte(out, ' ')
+          prevSpace = true
+        }
+      } else {
+        prevSpace = false
+        if (inTable && c == '|') {
+          pushStr(out, "\\|")
+        } else if (c == '\\' || c == '`' || c == '*' || c == '_' || c == '[' || c == ']' || c == '<' || c == '>' || c == '~') {
+          pushByte(out, '\\')
+          pushByte(out, c)
+        } else {
+          pushByte(out, c)
+        }
+      }
+    }
+  }
+}
+
+fn extractAttr(a: AllocRef, tagBody: str, attrName: str) -> ByteBuf {
+  var val = ByteBuf.new(a)
+  var i: usize = 0
+  while (i < tagBody.len && !isAsciiSpace(tagBody[i])) i += 1
+  while (i < tagBody.len) {
+    while (i < tagBody.len && isAsciiSpace(tagBody[i])) i += 1
+    if (i >= tagBody.len) break
+    const nameStart = i
+    while (i < tagBody.len && !isAsciiSpace(tagBody[i]) && tagBody[i] != '=' && tagBody[i] != '/') i += 1
+    const name = tagBody[nameStart..i]
+    while (i < tagBody.len && isAsciiSpace(tagBody[i])) i += 1
+    if (i < tagBody.len && tagBody[i] == '=') {
+      i += 1
+      while (i < tagBody.len && isAsciiSpace(tagBody[i])) i += 1
+      var vStart = i
+      var vEnd = i
+      if (i < tagBody.len && (tagBody[i] == '"' || tagBody[i] == '\'')) {
+        const q = tagBody[i]
+        i += 1
+        vStart = i
+        while (i < tagBody.len && tagBody[i] != q) i += 1
+        vEnd = i
+        if (i < tagBody.len) i += 1
+      } else {
+        while (i < tagBody.len && !isAsciiSpace(tagBody[i]) && tagBody[i] != '>') i += 1
+        vEnd = i
+      }
+      if (eqIgnoreAsciiCase(name, attrName)) {
+        // Decode entities in attribute value
+        const rawV = tagBody[vStart..vEnd]
+        var p: usize = 0
+        while (p < rawV.len) {
+          if (rawV[p] == '&') {
+            if let .Some(semi) = text.findByte(rawV, ';', p + 1) {
+              if (semi - p <= 16 && decodeEntity(&mut val, rawV[p + 1..semi])) {
+                p = semi + 1
+                continue
+              }
+            }
+          }
+          pushByte(&mut val, rawV[p])
+          p += 1
+        }
+        return val
+      }
+    }
+  }
+  return val
+}
+
+fn sanitizeHref(a: AllocRef, href: str) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  const t = trim(href)
+  if (t.len == 0 || t.len > 8192) return out
+  const allowed = text.startsWith(t, "http://") || text.startsWith(t, "https://") ||
+    text.startsWith(t, "mailto:") || text.startsWith(t, "#")
+  if (!allowed) return out
+  for (var i: usize = 0; i < t.len; i++) {
+    const c = t[i]
+    if (c < 0x20 || c == '<' || c == '>' || c == '\\') { out.clear()
+      return out }
+    if (c == ' ') pushStr(&mut out, "%20")
+    else if (c == '(') pushStr(&mut out, "%28")
+    else if (c == ')') pushStr(&mut out, "%29")
+    else pushByte(&mut out, c)
+  }
+  return out
+}
+
+fn ensureBlankLine(out: &mut ByteBuf) {
+  const s = out.asStr()
+  if (s.len == 0) return
+  if (s.len >= 2 && s[s.len - 1] == '\n' && s[s.len - 2] == '\n') return
+  if (s[s.len - 1] == '\n') pushByte(out, '\n')
+  else pushStr(out, "\n\n")
+}
+
+fn ensureNewline(out: &mut ByteBuf) {
+  const s = out.asStr()
+  if (s.len == 0 || s[s.len - 1] == '\n') return
+  pushByte(out, '\n')
+}
+
+/// Convert clipboard HTML into clean, safe Markdown (returns empty on malformed/disallowed input).
+pub fn htmlToMarkdown(a: AllocRef, htmlInput: str) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  if (htmlInput.len == 0 || htmlInput.len > PASTE_HTML_LIMIT) return out
+  // Strip trailing NULs and leading UTF-8 BOM
+  var start: usize = 0
+  var end = htmlInput.len
+  while (end > 0 && htmlInput[end - 1] == 0) end -= 1
+  if (end >= 3 && htmlInput[0] == 0xEF && htmlInput[1] == 0xBB && htmlInput[2] == 0xBF) start = 3
+  const src = htmlInput[start..end]
+  // Reject interior NUL
+  for (var k: usize = 0; k < src.len; k++) {
+    if (src[k] == 0) return out
+  }
+
+  var dropDepth: usize = 0
+  var rawDepth: usize = 0
+  var preDepth: usize = 0
+  var quoteDepth: usize = 0
+  var listOrdered = Vec<bool>.new(a)
+  var listCounter = Vec<u64>.new(a)
+  var inTable = false
+  var tableCols: usize = 0
+  var tableFirstRow = true
+  var curRowCols: usize = 0
+  var linkHrefStack = Vec<ByteBuf>.new(a)
+  var linkMarkStack = Vec<bool>.new(a)
+  var emphStack = Vec<u8>.new(a) // 1=**, 2=*, 3=***, 4=~~, 5===, 6=`
+  var domDepth: usize = 0
+  var codeBuf = ByteBuf.new(a)
+  var capturingInlineCode = false
+  var capturingPre = false
+
+  var i: usize = 0
+  while (i < src.len && out.len() < PASTE_OUTPUT_LIMIT) {
+    if (src[i] == '<') {
+      // Comment <!-- ... -->
+      if (i + 4 <= src.len && text.startsWith(src[i..], "<!--")) {
+        if let .Some(cend) = text.findStr(src, "-->", i + 4) {
+          i = cend + 3
+          continue
+        }
+        out.clear()
+        return out
+      }
+      // Declaration <! ... >
+      if (i + 2 <= src.len && (src[i + 1] == '!' || src[i + 1] == '?')) {
+        if let .Some(gt) = text.findByte(src, '>', i + 2) {
+          i = gt + 1
+          continue
+        }
+        out.clear()
+        return out
+      }
+      // Find closing '>' respecting quoted attribute values
+      var j = i + 1
+      var quote: u8 = 0
+      while (j < src.len && j - i <= MAX_TAG_BYTES) {
+        const c = src[j]
+        if (quote != 0) {
+          if (c == quote) quote = 0
+        } else {
+          if (c == '"' || c == '\'') quote = c
+          else if (c == '>') break
+        }
+        j += 1
+      }
+      if (j >= src.len || src[j] != '>') {
+        out.clear()
+        return out
+      }
+      const rawTag = trim(src[i + 1..j])
+      i = j + 1
+      if (rawTag.len == 0) continue
+
+      const closing = rawTag[0] == '/'
+      const selfClose = !closing && rawTag[rawTag.len - 1] == '/'
+      var body = closing ? trim(rawTag[1..]) : rawTag
+      if (selfClose && body.len > 0) body = trim(body[..body.len - 1])
+      var nameEnd: usize = 0
+      while (nameEnd < body.len && !isAsciiSpace(body[nameEnd]) && body[nameEnd] != '/') nameEnd += 1
+      const tagName = body[..nameEnd]
+
+      if (dropDepth > 0) {
+        if (isDroppedTag(tagName)) {
+          if (closing) dropDepth -= 1
+          else if (!selfClose) dropDepth += 1
+        }
+        continue
+      }
+
+      if (!closing && isDroppedTag(tagName)) {
+        if (!selfClose) dropDepth += 1
+        continue
+      }
+
+      if (!closing && !selfClose && !isVoidTag(tagName)) {
+        domDepth += 1
+        if (domDepth > MAX_DOM_DEPTH) { out.clear()
+          return out }
+      } else if (closing && domDepth > 0) {
+        domDepth -= 1
+      }
+
+      // Handle specific tags
+      if (!closing && eqIgnoreAsciiCase(tagName, "br")) {
+        if (inTable) pushByte(&mut out, ' ')
+        else pushByte(&mut out, '\n')
+        continue
+      }
+      if (!closing && eqIgnoreAsciiCase(tagName, "hr")) {
+        ensureBlankLine(&mut out)
+        pushStr(&mut out, "---\n\n")
+        continue
+      }
+      if (!closing && eqIgnoreAsciiCase(tagName, "img")) {
+        var alt = extractAttr(a, body, "alt")
+        if (alt.len() > 0) pushDecodedText(&mut out, alt.asStr(), false, inTable)
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "h1") || eqIgnoreAsciiCase(tagName, "h2") ||
+          eqIgnoreAsciiCase(tagName, "h3") || eqIgnoreAsciiCase(tagName, "h4") ||
+          eqIgnoreAsciiCase(tagName, "h5") || eqIgnoreAsciiCase(tagName, "h6")) {
+        if (!closing) {
+          ensureBlankLine(&mut out)
+          const level = @cast<usize>(tagName[1] - '0')
+          for (var h: usize = 0; h < level; h++) pushByte(&mut out, '#')
+          pushByte(&mut out, ' ')
+        } else {
+          ensureBlankLine(&mut out)
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "p") || eqIgnoreAsciiCase(tagName, "div") ||
+          eqIgnoreAsciiCase(tagName, "section") || eqIgnoreAsciiCase(tagName, "article")) {
+        if (!inTable && listOrdered.len() == 0) {
+          if (closing) ensureBlankLine(&mut out)
+          else if (out.len() > 0) ensureBlankLine(&mut out)
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "blockquote")) {
+        if (!closing) {
+          quoteDepth += 1
+          ensureBlankLine(&mut out)
+          pushStr(&mut out, "> ")
+        } else {
+          if (quoteDepth > 0) quoteDepth -= 1
+          ensureBlankLine(&mut out)
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "ul") || eqIgnoreAsciiCase(tagName, "ol")) {
+        if (!closing) {
+          if (listOrdered.len() == 0) ensureBlankLine(&mut out)
+          else ensureNewline(&mut out)
+          _ = listOrdered.push(eqIgnoreAsciiCase(tagName, "ol"))
+          _ = listCounter.push(0u64)
+        } else {
+          if (listOrdered.len() > 0) {
+            _ = listOrdered.pop()
+            _ = listCounter.pop()
+          }
+          if (listOrdered.len() == 0) ensureBlankLine(&mut out)
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "li")) {
+        if (!closing) {
+          ensureNewline(&mut out)
+          const depth = (listOrdered.len() > 0) ? listOrdered.len() - 1 : 0usize
+          for (var d: usize = 0; d < depth; d++) pushStr(&mut out, "    ")
+          if (listOrdered.len() > 0 && listOrdered.asSlice()[listOrdered.len() - 1]) {
+            var csl = listCounter.asMutSlice()
+            csl[csl.len - 1] += 1
+            pushU64(&mut out, csl[csl.len - 1])
+            pushStr(&mut out, ". ")
+          } else {
+            pushStr(&mut out, "- ")
+          }
+        } else {
+          ensureNewline(&mut out)
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "pre")) {
+        if (!closing) {
+          preDepth += 1
+          rawDepth += 1
+          capturingPre = true
+          codeBuf.clear()
+        } else {
+          if (preDepth > 0) preDepth -= 1
+          if (rawDepth > 0) rawDepth -= 1
+          if (capturingPre) {
+            capturingPre = false
+            const code = codeBuf.asStr()
+            // Pick fence length longer than any backtick run in code
+            var maxRun: usize = 0
+            var run: usize = 0
+            for (var k: usize = 0; k < code.len; k++) {
+              if (code[k] == '`') { run += 1
+                if (run > maxRun) maxRun = run }
+              else run = 0
+            }
+            var fenceLen = (maxRun >= 3) ? maxRun + 1 : 3usize
+            if (fenceLen > 63) fenceLen = 63
+            ensureBlankLine(&mut out)
+            for (var f: usize = 0; f < fenceLen; f++) pushByte(&mut out, '`')
+            pushByte(&mut out, '\n')
+            pushStr(&mut out, code)
+            if (code.len > 0 && code[code.len - 1] != '\n') pushByte(&mut out, '\n')
+            for (var f: usize = 0; f < fenceLen; f++) pushByte(&mut out, '`')
+            pushStr(&mut out, "\n\n")
+            codeBuf.clear()
+          }
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "code")) {
+        if (preDepth > 0) continue
+        if (!closing) {
+          rawDepth += 1
+          capturingInlineCode = true
+          codeBuf.clear()
+        } else {
+          if (rawDepth > 0) rawDepth -= 1
+          if (capturingInlineCode) {
+            capturingInlineCode = false
+            const code = codeBuf.asStr()
+            var maxRun: usize = 0
+            var run: usize = 0
+            for (var k: usize = 0; k < code.len; k++) {
+              if (code[k] == '`') { run += 1
+                if (run > maxRun) maxRun = run }
+              else run = 0
+            }
+            const ticks = maxRun + 1
+            for (var t: usize = 0; t < ticks; t++) pushByte(&mut out, '`')
+            const needPad = code.len > 0 && (code[0] == '`' || code[code.len - 1] == '`')
+            if (needPad) pushByte(&mut out, ' ')
+            pushStr(&mut out, code)
+            if (needPad) pushByte(&mut out, ' ')
+            for (var t: usize = 0; t < ticks; t++) pushByte(&mut out, '`')
+            codeBuf.clear()
+          }
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "a")) {
+        if (!closing) {
+          var rawHref = extractAttr(a, body, "href")
+          var safe = sanitizeHref(a, rawHref.asStr())
+          const hasLink = safe.len() > 0
+          _ = linkHrefStack.push(safe)
+          _ = linkMarkStack.push(hasLink)
+          if (hasLink) {
+            if (out.len() > 0 && out.asBytes()[out.len() - 1] == '!') {
+              pushByte(&mut out, ' ')
+            }
+            pushByte(&mut out, '[')
+          }
+        } else {
+          if (linkMarkStack.len() > 0) {
+            const hasLink = match linkMarkStack.pop() { .Some(b) => b, .None => false }
+            const href = match linkHrefStack.pop() { .Some(h) => h, .None => ByteBuf.new(a) }
+            if (hasLink) {
+              pushStr(&mut out, "](")
+              pushStr(&mut out, href.asStr())
+              pushByte(&mut out, ')')
+            }
+          }
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "strong")) {
+        pushStr(&mut out, "**")
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "em") || eqIgnoreAsciiCase(tagName, "i")) {
+        pushByte(&mut out, '*')
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "del") || eqIgnoreAsciiCase(tagName, "s") || eqIgnoreAsciiCase(tagName, "strike")) {
+        pushStr(&mut out, "~~")
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "mark")) {
+        pushStr(&mut out, "==")
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "b") || eqIgnoreAsciiCase(tagName, "span")) {
+        if (!closing) {
+          var style = extractAttr(a, body, "style")
+          const st = style.asStr()
+          var isBold = eqIgnoreAsciiCase(tagName, "b") ||
+            containsIgnoreAsciiCase(st, "font-weight:bold") || containsIgnoreAsciiCase(st, "font-weight: bold") ||
+            containsIgnoreAsciiCase(st, "font-weight:700") || containsIgnoreAsciiCase(st, "font-weight: 700") ||
+            containsIgnoreAsciiCase(st, "font-weight:800") || containsIgnoreAsciiCase(st, "font-weight: 800") ||
+            containsIgnoreAsciiCase(st, "font-weight:900") || containsIgnoreAsciiCase(st, "font-weight: 900")
+          if (containsIgnoreAsciiCase(st, "font-weight:normal") || containsIgnoreAsciiCase(st, "font-weight: normal")) isBold = false
+          const isItalic = containsIgnoreAsciiCase(st, "font-style:italic") || containsIgnoreAsciiCase(st, "font-style: italic")
+          var code: u8 = 0
+          if (isBold && isItalic) { pushStr(&mut out, "***")
+            code = 3 }
+          else if (isBold) { pushStr(&mut out, "**")
+            code = 1 }
+          else if (isItalic) { pushByte(&mut out, '*')
+            code = 2 }
+          _ = emphStack.push(code)
+        } else {
+          if let .Some(code) = emphStack.pop() {
+            if (code == 3) pushStr(&mut out, "***")
+            else if (code == 1) pushStr(&mut out, "**")
+            else if (code == 2) pushByte(&mut out, '*')
+          }
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "table")) {
+        if (!closing) {
+          inTable = true
+          tableFirstRow = true
+          tableCols = 0
+          ensureBlankLine(&mut out)
+        } else {
+          inTable = false
+          ensureBlankLine(&mut out)
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "tr")) {
+        if (!closing) {
+          curRowCols = 0
+          pushByte(&mut out, '|')
+        } else {
+          pushByte(&mut out, '\n')
+          if (tableFirstRow && curRowCols > 0) {
+            tableFirstRow = false
+            tableCols = curRowCols
+            pushByte(&mut out, '|')
+            for (var c: usize = 0; c < tableCols; c++) pushStr(&mut out, " --- |")
+            pushByte(&mut out, '\n')
+          }
+        }
+        continue
+      }
+      if (eqIgnoreAsciiCase(tagName, "th") || eqIgnoreAsciiCase(tagName, "td")) {
+        if (!closing) {
+          curRowCols += 1
+          pushByte(&mut out, ' ')
+        } else {
+          pushStr(&mut out, " |")
+        }
+        continue
+      }
+    } else {
+      // Text run up to next '<'
+      const nextLt = match text.findByte(src, '<', i) {
+        .Some(at) => at,
+        .None => src.len,
+      }
+      const chunk = src[i..nextLt]
+      i = nextLt
+      if (dropDepth > 0) continue
+      if (capturingPre || capturingInlineCode) {
+        pushDecodedText(&mut codeBuf, chunk, true, false)
+      } else {
+        pushDecodedText(&mut out, chunk, rawDepth > 0, inTable)
+      }
+    }
+  }
+
+  // Trim trailing whitespace/newlines
+  const trimmed = trim(out.asStr())
+  var clean = ByteBuf.new(a)
+  pushStr(&mut clean, trimmed)
+  return clean
+}

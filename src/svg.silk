@@ -1,0 +1,144 @@
+// Trusted SVG emission and palette sentinel tinting (`svg`).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.text
+import strutil { pushStr, pushByte, pushU64, pushXmlEscaped }
+
+pub struct PaletteColors<'a> {
+  pub ink: str<'a>,
+  pub muted: str<'a>,
+  pub selected: str<'a>,
+  pub accent: str<'a>,
+  pub blue: str<'a>,
+  pub green: str<'a>,
+  pub gold: str<'a>,
+  pub violet: str<'a>,
+  pub paper: str<'a>,
+  pub code: str<'a>,
+  pub line: str<'a>,
+  pub hover: str<'a>,
+}
+
+pub fn beginSvg(buf: &mut ByteBuf, width: u64, height: u64) {
+  pushStr(buf, "<svg xmlns='http://www.w3.org/2000/svg' width='")
+  pushU64(buf, width)
+  pushStr(buf, "' height='")
+  pushU64(buf, height)
+  pushStr(buf, "' viewBox='0 0 ")
+  pushU64(buf, width)
+  pushByte(buf, ' ')
+  pushU64(buf, height)
+  pushStr(buf, "'>")
+}
+
+pub fn endSvg(buf: &mut ByteBuf) {
+  pushStr(buf, "</svg>")
+}
+
+pub fn svgRect(buf: &mut ByteBuf, x: u64, y: u64, w: u64, h: u64, rx: u64, fill: str, stroke: str, strokeWidth: str) {
+  pushStr(buf, "<rect x='")
+  pushU64(buf, x)
+  pushStr(buf, "' y='")
+  pushU64(buf, y)
+  pushStr(buf, "' width='")
+  pushU64(buf, w)
+  pushStr(buf, "' height='")
+  pushU64(buf, h)
+  if (rx > 0) {
+    pushStr(buf, "' rx='")
+    pushU64(buf, rx)
+  }
+  pushStr(buf, "' fill='")
+  pushStr(buf, fill)
+  if (stroke.len > 0) {
+    pushStr(buf, "' stroke='")
+    pushStr(buf, stroke)
+    pushStr(buf, "' stroke-width='")
+    pushStr(buf, strokeWidth)
+  }
+  pushStr(buf, "'/>")
+}
+
+pub fn svgLine(buf: &mut ByteBuf, x1: u64, y1: u64, x2: u64, y2: u64, stroke: str, strokeWidth: str, dashed: bool) {
+  pushStr(buf, "<line x1='")
+  pushU64(buf, x1)
+  pushStr(buf, "' y1='")
+  pushU64(buf, y1)
+  pushStr(buf, "' x2='")
+  pushU64(buf, x2)
+  pushStr(buf, "' y2='")
+  pushU64(buf, y2)
+  pushStr(buf, "' stroke='")
+  pushStr(buf, stroke)
+  pushStr(buf, "' stroke-width='")
+  pushStr(buf, strokeWidth)
+  if (dashed) {
+    pushStr(buf, "' stroke-dasharray='5 4")
+  }
+  pushStr(buf, "'/>")
+}
+
+pub fn svgText(buf: &mut ByteBuf, x: u64, y: u64, label: str, fill: str, size: u64, anchor: str, bold: bool) {
+  pushStr(buf, "<text x='")
+  pushU64(buf, x)
+  pushStr(buf, "' y='")
+  pushU64(buf, y)
+  pushStr(buf, "' fill='")
+  pushStr(buf, fill)
+  pushStr(buf, "' font-family='-apple-system,BlinkMacSystemFont,sans-serif' font-size='")
+  pushU64(buf, size)
+  if (anchor.len > 0) {
+    pushStr(buf, "' text-anchor='")
+    pushStr(buf, anchor)
+  }
+  if (bold) {
+    pushStr(buf, "' font-weight='600")
+  }
+  pushStr(buf, "'>")
+  pushXmlEscaped(buf, label)
+  pushStr(buf, "</text>")
+}
+
+fn mapSentinel<'a>(hex: str, p: &PaletteColors<'a>) -> Option<str<'a>> {
+  if (text.eq(hex, "#111111")) return .Some(p.ink)
+  if (text.eq(hex, "#777777")) return .Some(p.muted)
+  if (text.eq(hex, "#eeeeee")) return .Some(p.selected)
+  if (text.eq(hex, "#ff0000")) return .Some(p.accent)
+  if (text.eq(hex, "#0000ff")) return .Some(p.blue)
+  if (text.eq(hex, "#00ff00")) return .Some(p.green)
+  if (text.eq(hex, "#ffff00")) return .Some(p.gold)
+  if (text.eq(hex, "#ff00ff")) return .Some(p.violet)
+  return .None
+}
+
+/// Replace sentinel hex colors only inside fill='#...' / stroke='#...' attributes.
+pub fn tintSvg<'a>(a: AllocRef, src: str, p: &PaletteColors<'a>) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  _ = out.reserve(src.len)
+  var i: usize = 0
+  while (i < src.len) {
+    var matched = false
+    if (i + 14 <= src.len && text.startsWith(src[i..], " fill='#")) {
+      const hex = src[i + 7..i + 14]
+      if let .Some(rep) = mapSentinel(hex, p) {
+        pushStr(&mut out, " fill='")
+        pushStr(&mut out, rep)
+        i += 14
+        matched = true
+      }
+    } else if (i + 16 <= src.len && text.startsWith(src[i..], " stroke='#")) {
+      const hex = src[i + 9..i + 16]
+      if let .Some(rep) = mapSentinel(hex, p) {
+        pushStr(&mut out, " stroke='")
+        pushStr(&mut out, rep)
+        i += 16
+        matched = true
+      }
+    }
+    if (!matched) {
+      pushByte(&mut out, src[i])
+      i += 1
+    }
+  }
+  return out
+}
